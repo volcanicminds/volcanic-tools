@@ -115,14 +115,14 @@
     "qrcode": "^1.5.4"
   },
   "peerDependencies": {
-    "@ai-sdk/anthropic": "^4.0.0",
-    "@ai-sdk/google": "^4.0.0",
-    "@ai-sdk/mistral": "^4.0.0",
-    "@ai-sdk/openai": "^4.0.0",
-    "@ai-sdk/otel": "^1.0.0",
+    "@ai-sdk/anthropic": "^4.0.71",
+    "@ai-sdk/google": "^4.0.87",
+    "@ai-sdk/mistral": "^4.0.56",
+    "@ai-sdk/openai": "^4.0.83",
+    "@ai-sdk/otel": "^1.0.127",
     "@modelcontextprotocol/server": "^2.3.0",
-    "ai": "^7.0.0",
-    "ai-sdk-ollama": "^4.0.0"
+    "ai": "^7.0.127",
+    "ai-sdk-ollama": "^4.4.0"
   },
   "peerDependenciesMeta": {
     "ai": {
@@ -177,7 +177,7 @@
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.50.0",
-    "zod": "^4.6.5"
+    "zod": "^4.6.7"
   },
   "engines": {
     "node": ">=26"
