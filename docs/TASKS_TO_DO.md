@@ -1,6 +1,6 @@
 # volcanic-tools, operational plan
 
-Last updated: 2 December 2026, plan created.
+Last updated: 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
 
 ## Context
 
@@ -17,3 +17,55 @@ shared by the four packages (publication on npm, the fate of `main`) live in vol
 - [ ] **1.1 Development majors.** TypeScript 7 (here `^5.9.3`, on npm 7.0.2), ESLint 10
   (`^9.39.2`, 10.16.0), `globals` 17 (`^16.5.0`, 17.15.0); versions read on npm on 2 December
   2026. Verification: lint, type-check, tests, build and publint green.
+
+## Phase 2, code review
+
+The codes after each step (`SENT-1`, `TOOLS-3`) are those of the code review of 28 December 2026.
+An item closes when the proof script gives the opposite outcome, the case is a test of the package
+and the documentation states the rule. Each step names the defect it removes.
+
+- [ ] **2.1 Resumable uploads.** An upload belongs to whoever opened it, on disk and on S3, and an
+  error never ends the server. Verification: `npm test` green with the new cases.
+  - [ ] TOOLS-1: `DELETE /files/<name>` removes any file of the local upload directory, another
+    user's upload metadata included.
+  - [ ] TOOLS-2: The owner check fails open when the store cannot be read: another subject gets the
+    upload.
+  - [ ] TOOLS-3: On S3, terminating a finished upload answers 500 and deletes nothing.
+  - [ ] TOOLS-6: An `async` upload hook that rejects becomes an unhandled rejection (process exit).
+  - [ ] TOOLS-8: Upload locks are per process: two instances can write the same upload at once.
+  - [ ] TOOLS-9: Resource limits are absent by default on uploads.
+  - [ ] TOOLS-10: The S3 driver sends files in cleartext unless `useSSL` is set.
+  - [ ] TOOLS-11: The S3 expiry sweep aborts multipart uploads that tus did not create.
+  - [ ] TOOLS-13: Internal error text reaches upload clients.
+  - [ ] TOOLS-21: S3 upload metadata is cached forever and `removeOwned` reads every upload of the
+    bucket.
+- [ ] **2.2 Object storage on one S3 client.** The storage module runs on the AWS SDK that the
+  package already carries. Verification: `npm test` green with the new cases, `npm audit --omit=dev`
+  clean.
+  - [ ] TOOLS-4: `StorageManager.uploadFile` with a stream and no `size` buffers 528 MiB per upload.
+  - [ ] TOOLS-5: Bulk deletions report success when S3 refused some keys.
+  - [ ] TOOLS-18: `uploadFile` silently ignores `options.contentType`.
+  - [ ] TOOLS-20 (with PKG-1): Two S3 clients: `minio` can go.
+- [ ] **2.3 Mailer, AI helpers and MCP.** Bounded in time, cancellable, and no internal message to a
+  client. Verification: `npm test` green with the new cases.
+  - [ ] TOOLS-14: `Mailer` cannot require TLS nor bound its timeouts.
+  - [ ] TOOLS-15: `PgVectorStore` has no index, no filter and writes a batch row by row.
+  - [ ] TOOLS-16: `PgVectorStore` quotes `schema` and `table` without escaping.
+  - [ ] TOOLS-17: `ConcurrencyGuard`: a queued call cannot be cancelled, streams are not counted,
+    limit `0` means 2.
+  - [ ] TOOLS-22: AI helpers drop cancellation and options.
+  - [ ] TOOLS-23: The two samples carry the same security-sensitive MCP glue.
+  - [ ] TOOLS-24: A tool output that cannot be serialised sends the raw exception to the MCP client
+    and skips `onError`.
+  - [ ] TOOLS-25: Mail text fallback loses links; small mailer edges.
+  - [ ] TOOLS-26: README drift: an upload snippet that throws and leaves uploads unowned, retired
+    model ids.
+- [ ] **2.4 Package.** A consumer installs what it uses. Verification: `npm run check-all`, `npx
+  publint`, install size of a consumer that imports one module.
+  - [ ] TOOLS-19: Every consumer installs 28 MB of adapters it may never import.
+  - [ ] PKG-9: Compiler checks that are off and cost nothing (`noImplicitReturns`, `noUnusedLocals`,
+    `noImplicitAny`).
+  - [ ] PKG-11: `SECURITY.md` and, where missing, `LICENSE`.
+  - [ ] PKG-12: Workflows: `permissions: contents: read`, actions pinned by hash, exact tool
+    versions.
+  - [ ] PKG-13: `@types/node` at the major of the required engine.
