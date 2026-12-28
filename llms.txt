@@ -233,15 +233,18 @@ Resumable uploads (tus protocol) on `@tus/server` 2, stored on the local disk (`
 interface TransferConfig {
   driver: 'local' | 's3'
   path: string                         // URL path the endpoint answers on, e.g. '/files'
-  maxSize?: number                     // bytes; default unlimited
+  maxSize: number                      // bytes one upload can have, required; 0 is no limit
+  canCreate?: (owner: string | undefined, uploadLength: number | undefined) => boolean | Promise<boolean>  // the quota: anything but true answers 413
+  locker?: Locker                      // from @tus/server; default a lock in this process's memory
   expireAfterMs?: number               // unfinished uploads older than this are deleted; default 24 h, 0 never
   expireFinishedAfterMs?: number       // finished uploads idle this long are deleted; default 0, never
   local?: { directory: string }        // required with driver 'local'
   s3?: {                               // required with driver 's3'
     bucket: string
+    prefix?: string                    // put as it is before every key, e.g. 'uploads/'; default none
     endPoint: string                   // host name, no scheme
     port?: number
-    useSSL?: boolean                   // default false (http)
+    useSSL?: boolean                   // default true (https); false for a local MinIO
     accessKey: string
     secretKey: string
     region?: string                    // default 'us-east-1'
@@ -249,7 +252,7 @@ interface TransferConfig {
   }
 }
 
-type TransferEventCallback<T extends Upload | string = Upload> = (uploadOrId: T, req: Request, res?: Response) => void  // web Request and Response
+type TransferEventCallback<T extends Upload | string = Upload> = (uploadOrId: T, req: Request, res?: Response) => void | Promise<void>  // web Request and Response
 type TransferValidator = (req: Request, uploadId: string) => Promise<void>  // the web Request tus built
 type TransferRequest = Pick<IncomingMessage, 'headers' | 'method' | 'url'>
 type AnonymousTransferCheck = (req: TransferRequest) => boolean | Promise<boolean>
@@ -275,33 +278,56 @@ class TransferManager {
 - Construction throws `TransferManager: Local driver requires "directory" path`,
   `TransferManager: S3 driver requires s3 config object`, `TransferManager: Unsupported driver <x>` or
   `TransferManager: expireAfterMs must be a whole number of milliseconds, 0 or more` (the same for
-  `expireFinishedAfterMs`).
+  `expireFinishedAfterMs`, and for `maxSize` in bytes, which has no default).
 - Owner: `handle(req, res, owner)` binds an upload the request creates to `owner`, kept in the upload's
   metadata under `owner`; the key a client sends is dropped, so only the server writes it. A request to an
   upload bound to another owner (HEAD, PATCH, GET, DELETE), or with no owner, gets tus's 404, as for an
-  upload that does not exist. An upload created without an owner is reached by its id alone. The check
+  upload that does not exist. So does one whose metadata the store cannot read, its owner included: on S3
+  a read that fails is a 404 too. An upload created without an owner is reached by its id alone. The check
   runs before the validator. `@volcanicminds/backend` passes the subject of the request.
+- Ids: an upload is known by the id the server generates, 32 lowercase hex characters. Any other name in the
+  URL gets 404, and so does `getServer().datastore.remove(name)`: the store's own files (`<id>.json` on disk,
+  `<id>.info` on S3) and the application's files in the same place are not uploads.
+- Quota: `canCreate(owner, uploadLength)` is asked before an upload is created; anything but `true` answers 413
+  `Upload quota exceeded`. `uploadLength` is `undefined` when the client defers the length: up to `maxSize`
+  bytes may follow, so refuse it if you count bytes. The application counts what an owner has.
+- Several instances on one store: share a `locker` (a `Locker` of `@tus/server`), or route every request for an
+  upload to the same instance. The default lock is this process's alone, and two instances writing the same
+  upload at once corrupt it. Nothing read from S3 is kept between requests.
 - Removal by owner: `removeOwned(owns)` deletes at once every upload whose owner `owns` answers true
   for, finished or not, and answers how many went; an upload with no owner stays. On S3 it deletes the
-  object or the part and the `.info`, and aborts the multipart upload of an unfinished one.
+  object or the part and the `.info`, and aborts the multipart upload of an unfinished one, as a DELETE of
+  the upload does; it reads the `.info` of every upload under the prefix, 16 at a time.
   `@volcanicminds/backend` calls it when it destroys a tenant, for the tenant's uploads.
 - Expiry: an unfinished upload is deleted `expireAfterMs` after its creation, and tus answers 410 for it
   in the meantime. A finished one is kept unless `expireFinishedAfterMs` is set: then it is deleted that
   long after its last byte (the file's last write; on S3 the object's), for an application that moves
   every upload elsewhere once finished and leaves behind the ones nobody came for. The manager sweeps on
   its own every `min(expireAfterMs, expireFinishedAfterMs, 1 hour)` over those above 0 (an unref'd
-  timer, so it never keeps the process alive; `close()` stops it); a failed sweep is written to
-  `console.error`. On S3 the finished sweep lists the bucket and deletes only an object that has the
-  `.info` of its upload beside it, with that `.info`. The local store's own sweep (`@tus/file-store`
+  timer, so it never keeps the process alive; `close()` stops it); a failed sweep is logged. On S3 the sweep
+  lists the keys under the prefix and deletes only an upload, that is an id with its `.info`: the other
+  objects of the bucket stay, and so do the multipart uploads another service has open. There the age of an
+  unfinished upload is that of its `.info`, which a client that deferred the length has rewritten when it
+  declares it. A multipart upload with no `.info`, left by a creation that failed halfway, is for a lifecycle
+  rule of the bucket (`AbortIncompleteMultipartUpload`). The local store's own sweep (`@tus/file-store`
   2.0.0) judges uploads by the offset saved at creation and would delete the finished ones too: the
   manager replaces it with one that reads the file's size. The S3 store's own (`@tus/s3-store` 2.0.1)
-  counts the objects it deletes, two for each upload: the manager replaces it too, so that
+  aborts every open multipart upload of the bucket and counts objects: the manager replaces it too, so that
   `cleanUpExpired` counts uploads on both drivers.
-- The S3 store uses path-style addressing and the endpoint `http(s)://endPoint[:port]`.
+- The S3 store uses path-style addressing and the endpoint `https://endPoint[:port]`, `http://` only with
+  `useSSL: false`. `prefix` goes before every key and stays out of the id: URLs, hooks and
+  `getServer().datastore` take and give the bare id.
 - The tus server is created with `respectForwardedHeaders: true`: upload URLs are built from
   `X-Forwarded-Host` and `X-Forwarded-Proto`, so put it behind a proxy that sets or strips them.
-- `setValidator` runs on every request tus handles (`onIncomingRequest`). A validator that throws refuses
-  the request: tus answers with the error's `status_code` and `body` when present, otherwise 500.
+- `setValidator` runs on every request that creates an upload or reaches one (`onIncomingRequest`). A
+  validator that throws refuses the request: tus answers with the error's `status_code` and `body` when it
+  has both.
+- Errors: one with no `body` answers its `status_code`, 500 without one, and the fixed text `Upload failed`,
+  never its message, which can hold a path or what S3 said. One with no `status_code` is logged.
+- Hooks: tus does not wait for an event callback. One that throws or rejects is logged, and neither fails the
+  request nor ends the process: what must not be lost belongs in the application's own queue.
+- Logged means on the host's logger (`global.log.error({ err }, message)`) when `global.isLoggingEnabled` is
+  on, on `console.error` otherwise.
 - `isValid` returns `true` only when a check set with `setAnonymousAccess` answers exactly `true`;
   without a check it returns `false`.
 - Runtime shapes: `@tus/server` 2 converts the Node request to a web `Request` (srvx) before calling hooks.
@@ -313,7 +339,9 @@ class TransferManager {
 import { TransferManager } from '@volcanicminds/tools/transfer'
 import * as log from '@volcanicminds/tools/logger'
 
-const transfer = new TransferManager({ driver: 'local', path: '/files', local: { directory: './uploads' } })
+const transfer = new TransferManager({
+  driver: 'local', path: '/files', maxSize: 10 * 1024 ** 3, local: { directory: './uploads' }
+})
 transfer.onUploadFinish((upload) => {
   log.info({ id: upload.id, size: upload.size }, 'upload finished')
 })
@@ -739,7 +767,9 @@ const challengeDeliveryManager = {
 }
 
 // TransferManagement: TransferManager implements it as it is; the backend mounts it at getPath()
-const transferManager = new TransferManager({ driver: 'local', path: '/files', local: { directory: './uploads' } })
+const transferManager = new TransferManager({
+  driver: 'local', path: '/files', maxSize: 10 * 1024 ** 3, local: { directory: './uploads' }
+})
 
 await startServer({ ...layer, mfaManager, challengeDeliveryManager, transferManager })
 ```
@@ -794,8 +824,9 @@ const callerFor = (req: FastifyRequest): ApiCaller => async ({ method, path, que
 | storage | `region` | `us-east-1` |
 | storage | presigned URL expiry | 86400 s (24 h) |
 | transfer | S3 `partSize` | 8 MiB (S3 minimum 5 MiB) |
-| transfer | `maxSize` | unlimited |
-| transfer | S3 `region`, addressing | `us-east-1`, path style |
+| transfer | `maxSize` | none: required, 0 is no limit |
+| transfer | `locker` | in the memory of the process |
+| transfer | S3 `region`, addressing, `useSSL` | `us-east-1`, path style, `true` |
 | ai | concurrency | openai 5, mistral 10, google 10, anthropic 5, ollama 2, other 2 |
 | ai | concurrency queue | 100 waiters per provider |
 | ai | `PgVectorStore` | table `embeddings`, distance `cosine`, `k` 5 |

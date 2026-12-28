@@ -1,6 +1,6 @@
 # volcanic-tools, operational plan
 
-Last updated: 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
+Last updated: 29 December 2026, 2.1 closed; 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
 
 ## Context
 
@@ -24,21 +24,25 @@ The codes after each step (`SENT-1`, `TOOLS-3`) are those of the code review of 
 An item closes when the proof script gives the opposite outcome, the case is a test of the package
 and the documentation states the rule. Each step names the defect it removes.
 
-- [ ] **2.1 Resumable uploads.** An upload belongs to whoever opened it, on disk and on S3, and an
+- [x] **2.1 Resumable uploads.** An upload belongs to whoever opened it, on disk and on S3, and an
   error never ends the server. Verification: `npm test` green with the new cases.
-  - [ ] TOOLS-1: `DELETE /files/<name>` removes any file of the local upload directory, another
+  - [x] TOOLS-1: `DELETE /files/<name>` removes any file of the local upload directory, another
     user's upload metadata included.
-  - [ ] TOOLS-2: The owner check fails open when the store cannot be read: another subject gets the
+  - [x] TOOLS-2: The owner check fails open when the store cannot be read: another subject gets the
     upload.
-  - [ ] TOOLS-3: On S3, terminating a finished upload answers 500 and deletes nothing.
-  - [ ] TOOLS-6: An `async` upload hook that rejects becomes an unhandled rejection (process exit).
-  - [ ] TOOLS-8: Upload locks are per process: two instances can write the same upload at once.
-  - [ ] TOOLS-9: Resource limits are absent by default on uploads.
-  - [ ] TOOLS-10: The S3 driver sends files in cleartext unless `useSSL` is set.
-  - [ ] TOOLS-11: The S3 expiry sweep aborts multipart uploads that tus did not create.
-  - [ ] TOOLS-13: Internal error text reaches upload clients.
-  - [ ] TOOLS-21: S3 upload metadata is cached forever and `removeOwned` reads every upload of the
+  - [x] TOOLS-3: On S3, terminating a finished upload answers 500 and deletes nothing.
+  - [x] TOOLS-6: An `async` upload hook that rejects becomes an unhandled rejection (process exit).
+  - [x] TOOLS-8: Upload locks are per process: two instances can write the same upload at once.
+  - [x] TOOLS-9: Resource limits are absent by default on uploads.
+  - [x] TOOLS-10: The S3 driver sends files in cleartext unless `useSSL` is set.
+  - [x] TOOLS-11: The S3 expiry sweep aborts multipart uploads that tus did not create.
+  - [x] TOOLS-13: Internal error text reaches upload clients.
+  - [x] TOOLS-21: S3 upload metadata is cached forever and `removeOwned` reads every upload of the
     bucket.
+  - 29 December 2026: `npm test` 151 passing, 3 pending, 0 failing; four planted defects caught. Over
+    HTTP on the local store, another subject's `DELETE` on an upload, on its `.json` and on a file of
+    the application answers 404 and the directory is unchanged. S3 is covered by the fake bucket of
+    the suite; the three pending cases run against a real one with `TRANSFER_S3_URL`.
 - [ ] **2.2 Object storage on one S3 client.** The storage module runs on the AWS SDK that the
   package already carries. Verification: `npm test` green with the new cases, `npm audit --omit=dev`
   clean.

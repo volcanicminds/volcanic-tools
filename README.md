@@ -204,7 +204,8 @@ import { TransferManager } from '@volcanicminds/tools/transfer'
 const transfer = new TransferManager({
   driver: 'local', // or 's3'
   path: '/files', // The HTTP endpoint path (e.g. http://localhost:3000/files)
-  maxSize: 10 * 1024 * 1024 * 1024, // 10 GB
+  maxSize: 10 * 1024 * 1024 * 1024, // 10 GB for one upload; required, 0 is no limit
+  canCreate: async (owner, uploadLength) => hasRoomFor(owner, uploadLength), // your quota (optional): anything but true answers 413
   expireAfterMs: 24 * 60 * 60 * 1000, // unfinished uploads go after a day (the default); 0 keeps them
   expireFinishedAfterMs: 0, // finished uploads are kept (the default); set it if you move each one elsewhere
 
@@ -216,13 +217,19 @@ const transfer = new TransferManager({
   // If driver is 's3'
   s3: {
     bucket: 'uploads',
+    prefix: 'tus/', // before every key (default none), when the bucket holds other things too
     endPoint: 'minio.example.com',
+    useSSL: true, // the default; false for a local MinIO over http
     accessKey: '...',
     secretKey: '...',
     partSize: 8 * 1024 * 1024 // 8MB chunks
   }
 })
 ```
+
+Two requests are kept off the same upload by a lock in the memory of the process. With several instances on one
+store, pass a `locker` they share (a `Locker` of `@tus/server`), or have the balancer send every request for an
+upload to the same instance.
 
 #### With @volcanicminds/backend
 
@@ -240,8 +247,10 @@ check given to `setAnonymousAccess` answers `true` for it, a signed upload link 
 transfer.setAnonymousAccess((req) => verifyUploadSignature(req.headers['x-upload-signature']))
 ```
 
-`setValidator` is a different gate: it runs inside tus on every request that got this far, with the
-web `Request` tus builds and the upload's id, and a validator that throws refuses the request.
+`setValidator` is a different gate: it runs inside tus on every request that creates an upload or reaches one,
+with the web `Request` tus builds and the upload's id, and a validator that throws refuses the request. Throw an
+object with a `status_code` and a `body` to choose the answer: any other error answers a fixed text and, with no
+`status_code`, 500 and a line in the log.
 
 Each upload belongs to whoever created it: the backend passes the request's subject to `handle`, and
 an upload bound to one subject answers 404 to every other, as if it did not exist. An upload left
@@ -265,7 +274,8 @@ fastify.all('/files/*', async (req, reply) => {
 #### Events
 
 You can listen for upload lifecycle events. Each hook gets the upload (its id alone on terminate) and the web
-`Request` tus built from the Node one; finish and terminate also get the web `Response`:
+`Request` tus built from the Node one; finish and terminate also get the web `Response`. A hook can be
+asynchronous, but tus does not wait for it: one that throws or rejects is logged, and the upload stands.
 
 ```typescript
 transfer.onUploadCreate((upload, req) => {
