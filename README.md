@@ -152,43 +152,60 @@ log.error({ err: new Error('Oops') }, 'Something went wrong')
 
 ---
 
-### Storage (S3 / Minio)
+### Storage (S3, MinIO)
 
-A robust wrapper around the `minio` client to handle file operations on S3-compatible storage.
+File operations on one bucket of any S3 compatible storage, AWS S3 and MinIO included, on the AWS SDK v3.
 
 ```typescript
 import { StorageManager } from '@volcanicminds/tools/storage'
 
 const storage = new StorageManager({
   endPoint: 'minio.example.com',
-  port: 9000,
-  useSSL: true,
+  port: 9000, // default the one of the scheme
+  useSSL: true, // the default; false for a local MinIO over http
   accessKey: 'minioadmin',
   secretKey: 'minioadmin',
-  bucket: 'my-bucket',
-  region: 'us-east-1'
+  bucket: 'my-bucket', // created by the first upload when missing
+  region: 'us-east-1', // the default
+  pathStyle: true, // the default; false puts the bucket in the host name
+  partSize: 16 * 1024 * 1024 // the default: the bytes of each part of a stream, 5 MiB or more
 })
 
 // Check connection
 const isConnected = await storage.verifyConnection() // true/false
 
-// Upload a file (Stream, Buffer, or Path)
+// Upload a file: a Buffer, a string (the content, not a path) or a stream of any length
 const info = await storage.uploadFile('folder/image.png', fileBuffer, {
   contentType: 'image/png',
-  metadata: { userId: '123' }
+  metadata: { owner: '123' } // user metadata, sent as x-amz-meta-owner
 })
 console.log('ETag:', info.etag)
 
-// Generate Presigned URLs (for frontend direct access)
-const downloadUrl = await storage.getFileUrl('folder/image.png', 3600) // Expires in 1h
-const uploadUrl = await storage.getUploadUrl('folder/new-image.png', 3600)
+await storage.uploadFile('folder/video.mp4', createReadStream('./video.mp4'), {
+  contentType: 'video/mp4',
+  signal: AbortSignal.timeout(10 * 60 * 1000) // gives it up, and leaves nothing of it in the bucket
+})
 
-// Check existence
+// Signed URLs, for a browser that goes straight to the storage: 15 minutes unless told otherwise, 7 days at most
+const downloadUrl = await storage.getFileUrl('folder/image.png', { expiry: 3600 })
+const uploadUrl = await storage.getUploadUrl('folder/new-image.png', {
+  contentType: 'image/png', // the PUT must send this type
+  size: 20480 // and exactly these bytes
+})
+
+// Check existence, read
 const exists = await storage.fileExists('folder/image.png')
+const { size, contentType, lastModified } = await storage.getFileStat('folder/image.png')
+const stream = await storage.getFileStream('folder/image.png')
 
 // Delete
 await storage.deleteFile('folder/image.png')
+await storage.deleteFiles(['a.txt', 'b.txt']) // rejects when S3 refused some: the error's `cause` lists them
 ```
+
+A stream is sent two parts at a time, so its length does not matter to the memory of the process. A signed upload URL
+with no `contentType` and no `size` takes any file: give both whenever you know them. The permissions each method
+needs are in [`llms.txt`](./llms.txt).
 
 ---
 
@@ -255,7 +272,8 @@ object with a `status_code` and a `body` to choose the answer: any other error a
 Each upload belongs to whoever created it: the backend passes the request's subject to `handle`, and
 an upload bound to one subject answers 404 to every other, as if it did not exist. An upload left
 unfinished is deleted after `expireAfterMs`, a finished one after `expireFinishedAfterMs` from its last
-byte when you set it; the manager sweeps on its own.
+byte when you set it; the manager sweeps on its own. `cleanUpExpired()` and `removeOwned(owns)` go on past an
+upload the store refuses to delete, and reject at the end with an `AggregateError` that names each one left.
 
 #### Integration with Fastify/Node Key
 

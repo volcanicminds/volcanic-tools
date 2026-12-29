@@ -4,7 +4,10 @@ import { join } from 'node:path'
 import { Server, EVENTS, ERRORS, Upload } from '@tus/server'
 import { FileStore } from '@tus/file-store'
 import { S3Store } from '@tus/s3-store'
-import * as log from '../util/logger.js'
+import { wholeNumber } from '../util/number.js'
+import { report } from '../util/report.js'
+import { deleteKeys, deleteObjects, missingOnS3, notDeleted, s3ClientConfig } from '../util/s3.js'
+import type { S3Connection } from '../util/s3.js'
 import type { KvStore, Locker } from '@tus/server'
 import type { MetadataValue } from '@tus/s3-store'
 import type { IncomingMessage, ServerResponse } from 'http'
@@ -19,18 +22,10 @@ const OWNER = 'owner'
  * of any other shape is not an upload, whatever the store holds under it.
  */
 const UPLOAD_ID = /^[0-9a-f]{32}$/
-/** The keys one DeleteObjects request of S3 takes at most. */
-const S3_DELETE_BATCH = 1000
 /** The uploads a walk over a bucket reads or deletes at once. */
 const S3_CONCURRENCY = 16
 /** The refusal of a creation `canCreate` does not allow. */
 const QUOTA_EXCEEDED = { status_code: 413, body: 'Upload quota exceeded\n' }
-
-/** Writes a failure nobody awaits to the host's logger, or to the console when the host has none on. */
-function report(message: string, error: unknown): void {
-  if (global.isLoggingEnabled && global.log) log.error({ err: error }, message)
-  else console.error(`${message}:`, error)
-}
 
 /** An error of a store that says the upload is not there (404) or no longer (410). */
 const gone = (error: { status_code?: number }) => error?.status_code === 404 || error?.status_code === 410
@@ -48,25 +43,36 @@ const ownedBy = (upload: Upload, owns: (owner: string) => boolean): boolean => {
   return owner != null && owns(owner)
 }
 
-/** `value`, refused unless it is a whole number, 0 or more. */
-function wholeNumber(name: string, value: number, unit: 'bytes' | 'milliseconds'): number {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`TransferManager: ${name} must be a whole number of ${unit}, 0 or more`)
-  }
-  return value
+/** What a walk over the uploads did: how many went, and an error for each that should have and did not. */
+interface Removal {
+  deleted: number
+  failed: Error[]
 }
 
-/** Whether S3 says that what was asked for is not there; some S3 servers answer one name for another. */
-const missingOnS3 = (error: { name?: string }) => ['NoSuchKey', 'NoSuchUpload', 'NotFound'].includes(error?.name ?? '')
+const failedUpload = (id: string, cause: unknown) => new Error(`Transfer: upload ${id} not deleted`, { cause })
 
-/** Runs `work` on every item, a slice at a time, a failure stopping at its slice: how many answered `true`. */
-async function countInSlices<T>(items: T[], work: (item: T) => Promise<boolean>): Promise<number> {
-  let count = 0
-  for (let i = 0; i < items.length; i += S3_CONCURRENCY) {
-    const answers = await Promise.all(items.slice(i, i + S3_CONCURRENCY).map(work))
-    count += answers.filter(Boolean).length
+/**
+ * Asks `remove` of every upload, `atOnce` at a time: it answers whether the upload went. One that
+ * fails keeps none of the others from its turn.
+ */
+async function removeEach(ids: string[], atOnce: number, remove: (id: string) => Promise<boolean>): Promise<Removal> {
+  const removal: Removal = { deleted: 0, failed: [] }
+  for (let i = 0; i < ids.length; i += atOnce) {
+    const slice = ids.slice(i, i + atOnce)
+    const answers = await Promise.allSettled(slice.map(remove))
+    answers.forEach((answer, at) => {
+      if (answer.status === 'rejected') removal.failed.push(failedUpload(slice[at], answer.reason))
+      else if (answer.value) removal.deleted++
+    })
   }
-  return count
+  return removal
+}
+
+/** How many uploads went, or one error with all that failed: nobody takes for deleted what is still there. */
+function outcome({ deleted, failed }: Removal): number {
+  if (failed.length === 0) return deleted
+  const uploads = failed.length === 1 ? 'upload' : 'uploads'
+  throw new AggregateError(failed, `Transfer: ${failed.length} ${uploads} not deleted, ${deleted} deleted`)
 }
 
 /**
@@ -104,18 +110,19 @@ class ExpiringFileStore extends FileStore {
   /** Deletes every upload `picked` says, one gone meanwhile counting as none: how many went. */
   private async removeWhere(picked: (upload: Upload) => boolean | Promise<boolean>): Promise<number> {
     if (!this.configstore.list) throw ERRORS.UNSUPPORTED_EXPIRATION_EXTENSION
-    let deleted = 0
-    for (const id of await this.configstore.list()) {
+    const removal = await removeEach(await this.configstore.list(), 1, async (id) => {
       const upload = await findUpload(this, id)
-      if (!upload || !(await picked(upload))) continue
-      await this.remove(id).then(
-        () => deleted++,
-        (error) => {
-          if (!gone(error)) throw error
+      if (!upload || !(await picked(upload))) return false
+      return this.remove(id).then(
+        () => true,
+        async (error) => {
+          // `FileStore` answers 404 to any failure of the disk: only an upload that is not there is gone.
+          if (gone(error) && !(await findUpload(this, id))) return false
+          throw error
         }
       )
-    }
-    return deleted
+    })
+    return outcome(removal)
   }
 
   private async expired(upload: Upload, now: number): Promise<boolean> {
@@ -201,8 +208,16 @@ class ExpiringS3Store extends S3Store {
     return this.reads.during(() => super.write(source, this.key(id), offset))
   }
 
-  async getUpload(id: string): Promise<Upload> {
-    return new Upload({ ...(await this.reads.during(() => super.getUpload(this.key(id)))), id })
+  /**
+   * An upload, 404 when S3 says it is not there. `S3Store` answers 404 to any failure to read the
+   * `.info`, and a client that gets one drops the upload and starts again: here the others go
+   * through, and the read of `S3Store` finds the `.info` in the cache.
+   */
+  getUpload(id: string): Promise<Upload> {
+    return this.reads.during(async () => {
+      if (!(await this.infoOf(id))) throw ERRORS.FILE_NOT_FOUND
+      return new Upload({ ...(await super.getUpload(this.key(id))), id })
+    })
   }
 
   declareUploadLength(id: string, length: number): Promise<void> {
@@ -224,27 +239,46 @@ class ExpiringS3Store extends S3Store {
     const past = (at: number, period: number) => period > 0 && now > at + period
 
     const unfinished = uploads.filter(({ created, finished }) => finished === undefined && past(created, expiration))
-    const deleted = await this.discardWhere(unfinished, () => true)
-
-    // Two keys each and no multipart upload left to abort: deleted in batches, with no `.info` read.
     const finished = uploads.filter((upload) => upload.finished !== undefined && past(upload.finished, this.finishedExpiration))
-    await this.deleteKeys(finished.flatMap(({ id }) => [this.key(id), this.infoKey(this.key(id))]))
-    return deleted + finished.length
+    const removals = [await this.discardWhere(unfinished, () => true), await this.discardFinished(finished)]
+    return outcome({
+      deleted: removals.reduce((count, { deleted }) => count + deleted, 0),
+      failed: removals.flatMap(({ failed }) => failed)
+    })
   }
 
   /** Deletes every upload whose owner `owns` names, finished or not: how many went. The owner is in the `.info`. */
   async removeOwned(owns: (owner: string) => boolean): Promise<number> {
-    return this.discardWhere(await this.uploads(), (info) => ownedBy(info.file, owns))
+    return outcome(await this.discardWhere(await this.uploads(), (info) => ownedBy(info.file, owns)))
   }
 
   /** Reads the `.info` of each upload and deletes those `picked` says, one gone meanwhile counting as none. */
-  private discardWhere(uploads: { id: string }[], picked: (info: MetadataValue) => boolean): Promise<number> {
-    return countInSlices(uploads, async ({ id }) => {
+  private discardWhere(uploads: { id: string }[], picked: (info: MetadataValue) => boolean): Promise<Removal> {
+    const ids = uploads.map(({ id }) => id)
+    return removeEach(ids, S3_CONCURRENCY, async (id) => {
       const info = await this.infoOf(id)
       if (!info || !picked(info)) return false
       await this.discard(id, info)
       return true
     })
+  }
+
+  /**
+   * Deletes finished uploads, two keys each and no multipart upload left to abort: in batches, with
+   * no `.info` read. The objects go first, as in `discard`.
+   */
+  private async discardFinished(uploads: { id: string }[]): Promise<Removal> {
+    const failed: Error[] = []
+    let left = uploads.map(({ id }) => id)
+    for (const keyOf of [(id: string) => this.key(id), (id: string) => this.infoKey(this.key(id))]) {
+      const kept = new Map((await deleteKeys(this.client, this.bucket, left.map(keyOf))).map((of) => [of.key, of]))
+      left = left.filter((id) => {
+        const refused = kept.get(keyOf(id))
+        if (refused) failed.push(failedUpload(id, notDeleted([refused])))
+        return !refused
+      })
+    }
+    return { deleted: left.length, failed }
   }
 
   /** What the `.info` of an upload says, `undefined` when there is none; any other failure to read it throws. */
@@ -257,8 +291,9 @@ class ExpiringS3Store extends S3Store {
 
   /**
    * Deletes all an upload has in the bucket: the multipart upload S3 keeps open for an unfinished
-   * one, its object or its part, and its `.info`. The abort comes first, so that if it fails the
-   * `.info`, which holds the multipart upload's id, is still there for the next attempt.
+   * one, its object or its part, and its `.info`. The `.info` goes last and only once the rest has
+   * gone: it says that the upload is there, whose it is and which multipart upload it has, and
+   * without it the next attempt would find nothing of what a failure left.
    */
   private async discard(id: string, info: MetadataValue): Promise<void> {
     const key = this.key(id)
@@ -270,7 +305,8 @@ class ExpiringS3Store extends S3Store {
           if (!missingOnS3(error)) throw error
         })
     }
-    await this.deleteKeys([key, this.infoKey(key), this.partKey(key, true)])
+    await deleteObjects(this.client, this.bucket, [key, this.partKey(key, true)])
+    await deleteObjects(this.client, this.bucket, [this.infoKey(key)])
   }
 
   /** The uploads under the prefix: when the `.info` of each was written, and the object of a finished one. */
@@ -293,13 +329,6 @@ class ExpiringS3Store extends S3Store {
       const id = name.endsWith(info) ? name.slice(0, -info.length) : ''
       return UPLOAD_ID.test(id) ? [{ id, created, finished: written.get(id) }] : []
     })
-  }
-
-  private async deleteKeys(keys: string[]): Promise<void> {
-    for (let i = 0; i < keys.length; i += S3_DELETE_BATCH) {
-      const batch = keys.slice(i, i + S3_DELETE_BATCH).map((Key) => ({ Key }))
-      await this.client.deleteObjects({ Bucket: this.bucket, Delete: { Objects: batch } })
-    }
   }
 }
 
@@ -340,16 +369,10 @@ export interface TransferConfig {
   }
 
   // S3/Minio Config
-  s3?: {
+  s3?: S3Connection & {
     bucket: string
     /** Put as it is before the key of everything the uploads keep in the bucket, e.g. `uploads/`. Default none. */
     prefix?: string
-    endPoint: string
-    port?: number
-    useSSL?: boolean // Default true: `false` sends the uploads and the signed requests in the clear
-    accessKey: string
-    secretKey: string
-    region?: string
     partSize?: number // Minimum 5MB for S3
   }
 }
@@ -385,9 +408,13 @@ export class TransferManager {
   private readonly sweep: NodeJS.Timeout | null = null
 
   constructor(config: TransferConfig) {
-    const maxSize = wholeNumber('maxSize', config.maxSize, 'bytes')
-    const expireAfterMs = wholeNumber('expireAfterMs', config.expireAfterMs ?? DAY, 'milliseconds')
-    const expireFinishedAfterMs = wholeNumber('expireFinishedAfterMs', config.expireFinishedAfterMs ?? 0, 'milliseconds')
+    const maxSize = wholeNumber('TransferManager: maxSize', config.maxSize, 'bytes')
+    const expireAfterMs = wholeNumber('TransferManager: expireAfterMs', config.expireAfterMs ?? DAY, 'milliseconds')
+    const expireFinishedAfterMs = wholeNumber(
+      'TransferManager: expireFinishedAfterMs',
+      config.expireFinishedAfterMs ?? 0,
+      'milliseconds'
+    )
     this.config = { ...config, expireAfterMs, expireFinishedAfterMs }
     const store = this.createStore()
 
@@ -445,7 +472,9 @@ export class TransferManager {
 
   /**
    * Deletes the unfinished uploads older than `expireAfterMs`, and the finished ones idle past
-   * `expireFinishedAfterMs`; the sweep calls it on its own.
+   * `expireFinishedAfterMs`; the sweep calls it on its own. Answers how many went. One that cannot be
+   * deleted keeps none of the others: the call rejects at the end, with an `AggregateError` that holds
+   * an error for each upload still there.
    */
   public cleanUpExpired(): Promise<number> {
     return this.server.cleanUpExpiredUploads()
@@ -454,7 +483,8 @@ export class TransferManager {
   /**
    * Deletes every upload whose owner (the one `handle` bound it to) `owns` names, finished or not,
    * now and not at the sweep: a tenant destroyed takes its uploads with it. An upload with no owner
-   * is nobody's and stays. Answers how many went.
+   * is nobody's and stays. Answers how many went, and rejects as `cleanUpExpired` does when any that
+   * should have is still there.
    */
   public removeOwned(owns: (owner: string) => boolean): Promise<number> {
     return (this.server.datastore as ExpiringFileStore | ExpiringS3Store).removeOwned(owns)
@@ -508,25 +538,14 @@ export class TransferManager {
         throw new Error('TransferManager: S3 driver requires s3 config object')
       }
 
-      const { endPoint, port, useSSL = true, accessKey, secretKey, bucket, prefix, region, partSize } = this.config.s3
-
-      const protocol = useSSL ? 'https:' : 'http:'
-      const endpointUrl = port ? `${protocol}//${endPoint}:${port}` : `${protocol}//${endPoint}`
+      const { bucket, prefix, partSize, ...connection } = this.config.s3
 
       return new ExpiringS3Store(
         {
           partSize: partSize || 8 * 1024 * 1024,
           expirationPeriodInMilliseconds: this.config.expireAfterMs,
-          s3ClientConfig: {
-            bucket: bucket, // Required inside s3ClientConfig by @tus/s3-store types
-            region: region || 'us-east-1',
-            endpoint: endpointUrl,
-            credentials: {
-              accessKeyId: accessKey,
-              secretAccessKey: secretKey
-            },
-            forcePathStyle: true
-          }
+          // `@tus/s3-store` takes the bucket among the options of the client.
+          s3ClientConfig: { ...s3ClientConfig(connection), bucket }
         },
         this.config.expireFinishedAfterMs ?? 0,
         prefix ?? ''

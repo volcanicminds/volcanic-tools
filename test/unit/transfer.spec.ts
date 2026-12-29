@@ -12,7 +12,7 @@
 //
 import { expect } from 'expect'
 import { createHash } from 'crypto'
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs'
+import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { createServer } from 'http'
 import type { AddressInfo } from 'net'
 import { tmpdir } from 'os'
@@ -21,6 +21,8 @@ import { Readable } from 'stream'
 import { S3 as S3Client } from '@aws-sdk/client-s3'
 import { EVENTS, Upload } from '@tus/server'
 import { TransferManager } from '../../lib/transfer/index.js'
+import { FakeBucket, s3Error, serveBucket } from '../fixtures/fake-bucket.js'
+import { logged } from '../fixtures/host-log.js'
 
 const S3 = {
   bucket: 'uploads',
@@ -33,135 +35,6 @@ const S3 = {
 
 /** An upload id of the shape the server generates, the same for the same name. */
 const idOf = (name: string) => createHash('md5').update(name).digest('hex')
-
-/** An error as the AWS SDK throws it: S3's code in `name` and `Code`, and none in `code`. */
-const s3Error = (name: string) => Object.assign(new Error(name), { name, Code: name, $fault: 'client', $metadata: {} })
-
-/**
- * A bucket in memory behind the S3 calls the store makes: listed three keys at a time, and
- * answering for a missing object, and for a multipart upload completed or aborted, as S3 does.
- */
-class FakeBucket {
-  readonly objects = new Map<string, { body: string; metadata: Record<string, string>; at: Date }>()
-  /** The multipart uploads open, by their id. */
-  readonly open = new Map<string, { key: string; at: Date; parts: { PartNumber: number; ETag: string; body: string }[] }>()
-  /** The keys read, in order, and the most reads there were at once. */
-  readonly reads: string[] = []
-  mostReadsAtOnce = 0
-  /** Thrown by the next call of that name, once. */
-  readonly failing: Record<string, Error> = {}
-  private reading = 0
-  private opened = 0
-
-  keys = () => [...this.objects.keys()].sort()
-
-  put(key: string, { body = '', metadata = {}, at = new Date() }: { body?: string; metadata?: any; at?: Date } = {}) {
-    this.objects.set(key, { body, metadata, at })
-  }
-
-  start(key: string, at = new Date()): string {
-    const uploadId = `mp-${++this.opened}`
-    this.open.set(uploadId, { key, at, parts: [] })
-    return uploadId
-  }
-
-  /** An upload as tus leaves it `at` a time: its `.info`, and the object when finished or the part when not. */
-  upload(key: string, { owner, finished = false, at = new Date() }: { owner?: string; finished?: boolean; at?: Date } = {}) {
-    const uploadId = this.start(key, at)
-    if (finished) this.open.delete(uploadId)
-    const file = { id: key, size: 5, offset: 0, metadata: owner ? { owner } : {}, creation_date: at.toISOString() }
-    this.put(`${key}.info`, { body: JSON.stringify(file), metadata: { 'upload-id': uploadId }, at })
-    this.put(finished ? key : `${key}.part`, { body: finished ? 'hello' : 'he', at })
-  }
-
-  private fail(call: string) {
-    const error = this.failing[call]
-    delete this.failing[call]
-    if (error) throw error
-  }
-
-  private multipart(uploadId: string) {
-    const open = this.open.get(uploadId)
-    if (!open) throw s3Error('NoSuchUpload')
-    return open
-  }
-
-  private object(key: string, missing: string) {
-    const object = this.objects.get(key)
-    if (!object) throw s3Error(missing)
-    return object
-  }
-
-  private static async text(body: any): Promise<string> {
-    if (typeof body === 'string') return body
-    const chunks: Buffer[] = []
-    for await (const chunk of body) chunks.push(chunk)
-    return Buffer.concat(chunks).toString()
-  }
-
-  readonly client = {
-    listObjectsV2: async ({ Prefix = '', ContinuationToken }: any) => {
-      const keys = this.keys().filter((key) => key.startsWith(Prefix))
-      const from = Number(ContinuationToken ?? 0)
-      const next = from + 3 < keys.length ? String(from + 3) : undefined
-      return {
-        Contents: keys.slice(from, from + 3).map((Key) => ({ Key, LastModified: this.objects.get(Key)!.at })),
-        IsTruncated: next !== undefined,
-        NextContinuationToken: next
-      }
-    },
-    listMultipartUploads: async ({ Prefix = '' }: any) => ({
-      Uploads: [...this.open]
-        .filter(([, { key }]) => key.startsWith(Prefix))
-        .map(([UploadId, { key, at }]) => ({ Key: key, UploadId, Initiated: at })),
-      IsTruncated: false
-    }),
-    getObject: async ({ Key }: any) => {
-      this.reads.push(Key)
-      this.mostReadsAtOnce = Math.max(this.mostReadsAtOnce, ++this.reading)
-      try {
-        await new Promise((resolve) => setImmediate(resolve))
-        this.fail('getObject')
-        const { body, metadata } = this.object(Key, 'NoSuchKey')
-        const Body = Object.assign(Readable.from([Buffer.from(body)]), { transformToString: async () => body })
-        return { Metadata: metadata, Body }
-      } finally {
-        this.reading--
-      }
-    },
-    headObject: async ({ Key }: any) => ({ ContentLength: this.object(Key, 'NotFound').body.length }),
-    putObject: async ({ Key, Body, Metadata }: any) => {
-      this.fail('putObject')
-      this.put(Key, { body: await FakeBucket.text(Body), metadata: Metadata })
-      return {}
-    },
-    deleteObject: async ({ Key }: any) => void this.objects.delete(Key),
-    deleteObjects: async ({ Delete }: any) => {
-      for (const { Key } of Delete.Objects) this.objects.delete(Key)
-      return {}
-    },
-    createMultipartUpload: async ({ Key }: any) => ({ Key, UploadId: this.start(Key) }),
-    uploadPart: async ({ UploadId, PartNumber, Body }: any) => {
-      const part = { PartNumber, ETag: `etag-${PartNumber}`, body: await FakeBucket.text(Body) }
-      this.multipart(UploadId).parts.push(part)
-      return { ETag: part.ETag }
-    },
-    listParts: async ({ UploadId }: any) => ({
-      Parts: this.multipart(UploadId).parts.map(({ PartNumber, ETag, body }) => ({ PartNumber, ETag, Size: body.length }))
-    }),
-    completeMultipartUpload: async ({ Key, UploadId }: any) => {
-      this.put(Key, { body: this.multipart(UploadId).parts.map(({ body }) => body).join('') })
-      this.open.delete(UploadId)
-      return { Location: Key }
-    },
-    abortMultipartUpload: async ({ UploadId }: any) => {
-      this.fail('abortMultipartUpload')
-      this.multipart(UploadId)
-      this.open.delete(UploadId)
-      return {}
-    }
-  }
-}
 
 /** Serves `manager` on the loopback, as the owner the `x-owner` header names: where, and how to stop. */
 async function serve(manager: TransferManager) {
@@ -178,21 +51,6 @@ async function serve(manager: TransferManager) {
 
 const TUS = { 'Tus-Resumable': '1.0.0' }
 const APPEND = { 'Upload-Offset': '0', 'Content-Type': 'application/offset+octet-stream' }
-
-/** What the module logs while `work` runs, on the host's logger: the errors, with their messages. */
-async function logged(work: () => Promise<void>): Promise<[message: string, error: string][]> {
-  const host = globalThis as any
-  const { isLoggingEnabled, log } = host
-  const lines: [string, string][] = []
-  host.isLoggingEnabled = true
-  host.log = { error: ({ err }: any, message: string) => lines.push([message, err.message]) }
-  try {
-    await work()
-  } finally {
-    Object.assign(host, { isLoggingEnabled, log })
-  }
-  return lines
-}
 
 let directory: string
 
@@ -410,13 +268,21 @@ describe('TransferManager', () => {
       expect((await head(url, 'tenant-a/token:1')).status).toBe(200)
     })
 
-    it('answers 404 when the store cannot say whose the upload is, and opens it to nobody', async () => {
+    // A client that gets 404 drops the upload and starts again: the disk only knows that it reads nothing,
+    // S3 says whether the upload is missing or the read failed.
+    const unreadable = driver === 'local' ? 404 : 500
+    it(`answers ${unreadable} when the store cannot say whose the upload is, and opens it to nobody`, async () => {
       const url = await create('tenant-a/token:1')
       const kept = names()
-      for (const request of [head, patch, remove]) {
-        failOneRead()
-        expect((await request(url, 'tenant-b/token:1')).status).toBe(404)
-      }
+      const lines = await logged(async () => {
+        for (const owner of ['tenant-b/token:1', 'tenant-a/token:1']) {
+          for (const request of [head, patch, remove]) {
+            failOneRead()
+            expect((await request(url, owner)).status).toBe(unreadable)
+          }
+        }
+      })
+      expect(lines).toEqual(driver === 'local' ? [] : Array(6).fill(['Transfer: request failed', 'SlowDown']))
       expect(names()).toEqual(kept)
       expect((await head(url, 'tenant-a/token:1')).headers.get('upload-offset')).toBe('0')
     })
@@ -543,6 +409,57 @@ describe('TransferManager', () => {
     })
   })
 
+  describe('what S3 answers, over HTTP', () => {
+    // The client of the store is the real one here: the names of the errors, and a deletion refused in
+    // an answer of 200, are read from what S3 writes.
+    const bucket = new FakeBucket()
+    const id = idOf('on the wire')
+    let s3: Awaited<ReturnType<typeof serveBucket>>
+    let served: Awaited<ReturnType<typeof serve>>
+    const ask = (method: string, owner: string, of = id) =>
+      fetch(`${served.base}/files/${of}`, { method, headers: { ...TUS, 'x-owner': owner } })
+
+    before(async () => {
+      s3 = await serveBucket(bucket)
+      const config = { bucket: S3.bucket, ...s3.connection }
+      served = await serve(new TransferManager({ driver: 's3', path: '/files', maxSize: 0, s3: config }))
+    })
+    after(async () => {
+      await served.stop()
+      await s3.stop()
+    })
+    beforeEach(() => bucket.upload(id, { owner: 'token:1', finished: true }))
+
+    it('tells an upload that is not there, 404, from an S3 that does not answer, 500, whoever asks', async () => {
+      expect((await ask('HEAD', 'token:1')).status).toBe(200)
+      expect((await ask('HEAD', 'token:1', idOf('nothing'))).status).toBe(404)
+      const lines = await logged(async () => {
+        bucket.broken.getObject = s3Error('SlowDown')
+        try {
+          expect((await ask('HEAD', 'token:1')).status).toBe(500)
+          const refused = await ask('GET', 'token:2')
+          expect([refused.status, await refused.text()]).toEqual([500, 'Upload failed\n'])
+        } finally {
+          delete bucket.broken.getObject
+        }
+      })
+      expect(lines).toEqual(Array(2).fill(['Transfer: request failed', 'SlowDown']))
+      expect((await ask('HEAD', 'token:2')).status).toBe(404)
+    })
+
+    it('fails the DELETE of an upload S3 refuses to delete, and serves it again once S3 allows it', async () => {
+      bucket.refused.set(id, 'AccessDenied')
+      const lines = await logged(async () => {
+        expect((await ask('DELETE', 'token:1')).status).toBe(500)
+      })
+      expect(lines).toEqual([['Transfer: request failed', 'S3: 1 object not deleted (AccessDenied)']])
+      expect(bucket.keys()).toEqual([id, `${id}.info`])
+      bucket.refused.clear()
+      expect((await ask('DELETE', 'token:1')).status).toBe(204)
+      expect(bucket.keys()).toEqual([])
+    })
+  })
+
   describe('a prefix on the keys of S3', () => {
     it('keeps an upload under the prefix, and leaves it out of the id everyone else sees', async () => {
       const bucket = new FakeBucket()
@@ -605,6 +522,12 @@ describe('TransferManager', () => {
       return own
     }
     const [finished, unfinished] = [idOf('finished'), idOf('unfinished')]
+    /** The uploads a removal that rejects says are still there, each with the message of what kept it. */
+    const failures = async (removal: Promise<number>): Promise<[id: string, reason: string][]> => {
+      const error = await removal.then(() => undefined, (error) => error)
+      expect(error).toBeInstanceOf(AggregateError)
+      return error.errors.map(({ message, cause }: any) => [message.match(/upload (\w+) not deleted/)[1], cause.message])
+    }
     const until = async (done: () => Promise<boolean>) => {
       const deadline = Date.now() + 2000
       while (!(await done()) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 25))
@@ -702,11 +625,109 @@ describe('TransferManager', () => {
       const manager = onS3(bucket, { expireAfterMs: 30_000 })
       try {
         bucket.failing.abortMultipartUpload = s3Error('SlowDown')
-        await expect(manager.cleanUpExpired()).rejects.toThrow('SlowDown')
+        expect(await failures(manager.cleanUpExpired())).toEqual([[unfinished, 'SlowDown']])
         expect(await manager.cleanUpExpired()).toBe(1)
         expect([bucket.keys(), bucket.open.size]).toEqual([[], 0])
       } finally {
         manager.close()
+      }
+    })
+
+    it('on S3, sweeps every upload it can past one it cannot, and says at the end which are still there', async () => {
+      const bucket = new FakeBucket()
+      const at = new Date(Date.now() - 60_000)
+      const [locked, unread, unaborted] = [idOf('locked'), idOf('unread'), idOf('unaborted')]
+      // More than one walk of 16, and more keys than one request of S3 deletes.
+      const others = Array.from({ length: 1100 }, (_, i) => idOf(`other ${i}`))
+      for (const id of [locked, ...others]) bucket.upload(id, { finished: true, at })
+      for (const id of [unread, unaborted, ...others.slice(0, 40).map((id) => idOf(id))]) bucket.upload(id, { at })
+      bucket.refused.set(locked, 'AccessDenied')
+      const { getObject, abortMultipartUpload } = bucket.client
+      const client = {
+        ...bucket.client,
+        getObject: async (input: any) => {
+          if (input.Key === `${unread}.info`) throw s3Error('SlowDown')
+          return getObject(input)
+        },
+        abortMultipartUpload: async (input: any) => {
+          if (input.Key === unaborted) throw s3Error('InternalError')
+          return abortMultipartUpload(input)
+        }
+      }
+      const manager = onS3(bucket, { expireAfterMs: 30_000, expireFinishedAfterMs: 30_000 })
+      ;(manager.getServer().datastore as any).client = client
+      try {
+        const swept = manager.cleanUpExpired()
+        await expect(swept).rejects.toThrow('Transfer: 3 uploads not deleted, 1140 deleted')
+        expect((await failures(swept)).sort()).toEqual(
+          [
+            [locked, 'S3: 1 object not deleted (AccessDenied)'],
+            [unread, 'SlowDown'],
+            [unaborted, 'InternalError']
+          ].sort()
+        )
+        // Each is there whole, for the next sweep to find.
+        expect(bucket.keys()).toEqual(
+          [locked, `${locked}.info`, ...[unread, unaborted].flatMap((id) => [`${id}.info`, `${id}.part`])].sort()
+        )
+        expect(Math.max(...bucket.deletions.map((keys) => keys.length))).toBe(1000)
+
+        bucket.refused.clear()
+        ;(manager.getServer().datastore as any).client = bucket.client
+        expect(await manager.cleanUpExpired()).toBe(3)
+        expect([bucket.keys(), bucket.open.size]).toEqual([[], 0])
+      } finally {
+        manager.close()
+      }
+    })
+
+    it('on S3, removes every upload of an owner past one S3 refuses to delete, which stays there to be found again', async () => {
+      const bucket = new FakeBucket()
+      const locked = idOf('upload 0')
+      for (let i = 0; i < 40; i++) bucket.upload(idOf(`upload ${i}`), { owner: 'gone/token:1', finished: true })
+      bucket.refused.set(locked, 'AccessDenied')
+      const manager = onS3(bucket, { expireAfterMs: 0 })
+      const owns = (owner: string) => owner.startsWith('gone/')
+      try {
+        for (const deleted of [39, 0]) {
+          const removed = manager.removeOwned(owns)
+          await expect(removed).rejects.toThrow(`Transfer: 1 upload not deleted, ${deleted} deleted`)
+          expect(await failures(removed)).toEqual([[locked, 'S3: 1 object not deleted (AccessDenied)']])
+          const [{ cause }] = await removed.catch(({ errors }) => errors)
+          expect(cause.cause).toEqual([{ key: locked, code: 'AccessDenied' }])
+          expect(bucket.keys()).toEqual([locked, `${locked}.info`])
+        }
+        bucket.refused.clear()
+        expect(await manager.removeOwned(owns)).toBe(1)
+        expect(bucket.keys()).toEqual([])
+      } finally {
+        manager.close()
+      }
+    })
+
+    it('on the disk, removes every upload past one the disk refuses to delete, and says at the end which', async function () {
+      // Root deletes from a directory it cannot write.
+      if (process.getuid?.() === 0) return this.skip()
+      const own = await prepared()
+      const manager = local({ local: { directory: own }, expireAfterMs: 0 })
+      const store = manager.getServer().datastore
+      const { remove } = store
+      store.remove = async (id) => {
+        chmodSync(own, id === finished ? 0o500 : 0o700)
+        await remove.call(store, id).finally(() => chmodSync(own, 0o700))
+      }
+      const owned = async (id: string) => {
+        const upload = await store.getUpload(id)
+        await (store as any).configstore.set(id, { ...upload, metadata: { owner: 'gone/token:1' } })
+      }
+      try {
+        await owned(finished)
+        await owned(unfinished)
+        expect((await failures(manager.removeOwned(() => true))).map(([id]) => id)).toEqual([finished])
+        expect(readdirSync(own).sort()).toEqual([finished, `${finished}.json`])
+      } finally {
+        manager.close()
+        rmSync(own, { recursive: true, force: true })
       }
     })
 

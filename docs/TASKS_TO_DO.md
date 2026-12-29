@@ -1,6 +1,6 @@
 # volcanic-tools, operational plan
 
-Last updated: 29 December 2026, 2.1 closed; 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
+Last updated: 29 December 2026, 2.1 and 2.2 closed; 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
 
 ## Context
 
@@ -43,13 +43,16 @@ and the documentation states the rule. Each step names the defect it removes.
     HTTP on the local store, another subject's `DELETE` on an upload, on its `.json` and on a file of
     the application answers 404 and the directory is unchanged. S3 is covered by the fake bucket of
     the suite; the three pending cases run against a real one with `TRANSFER_S3_URL`.
-- [ ] **2.2 Object storage on one S3 client.** The storage module runs on the AWS SDK that the
+- [x] **2.2 Object storage on one S3 client.** The storage module runs on the AWS SDK that the
   package already carries. Verification: `npm test` green with the new cases, `npm audit --omit=dev`
   clean.
-  - [ ] TOOLS-4: `StorageManager.uploadFile` with a stream and no `size` buffers 528 MiB per upload.
-  - [ ] TOOLS-5: Bulk deletions report success when S3 refused some keys.
-  - [ ] TOOLS-18: `uploadFile` silently ignores `options.contentType`.
-  - [ ] TOOLS-20 (with PKG-1): Two S3 clients: `minio` can go.
+  - [x] TOOLS-4: `StorageManager.uploadFile` with a stream and no `size` buffers 528 MiB per upload.
+  - [x] TOOLS-5: Bulk deletions report success when S3 refused some keys.
+  - [x] TOOLS-18: `uploadFile` silently ignores `options.contentType`.
+  - [x] TOOLS-20 (with PKG-1): Two S3 clients: `minio` can go.
+  - 29 December 2026: `npm test` 176 passing, 3 pending, 0 failing, planted defects all caught;
+    `npm audit --omit=dev` 0 vulnerabilities. A stream of unknown length goes in parts of 16 MiB, two
+    in memory at most. The storage is tested on the fake bucket of the suite, not on a real one.
 - [ ] **2.3 Mailer, AI helpers and MCP.** Bounded in time, cancellable, and no internal message to a
   client. Verification: `npm test` green with the new cases.
   - [ ] TOOLS-14: `Mailer` cannot require TLS nor bound its timeouts.
