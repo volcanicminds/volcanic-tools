@@ -29,11 +29,21 @@ export interface ApiResponse {
  * request (a session cookie or an integration token, forwarded to `server.inject` or `fetch`).
  * Never a service credential: a tool sees what the person using it would see.
  */
-export type ApiCaller = (request: ApiRequest) => Promise<ApiResponse>
+export type ApiCaller = (request: ApiRequest, options?: ApiCallOptions) => Promise<ApiResponse>
+
+export interface ApiCallOptions {
+  /** Aborts with the agent's call or the MCP request the tool runs for. */
+  signal?: AbortSignal
+}
 
 export interface ToolContext {
-  /** The API as the caller: resolves with the body of a 2xx, throws a `ToolCallError` otherwise. */
+  /**
+   * The API as the caller: resolves with the body of a 2xx, throws a `ToolCallError` otherwise. The
+   * caller gets `signal` with every call.
+   */
   call: <T = unknown>(request: ApiRequest) => Promise<T>
+  /** Aborts when nobody waits for the tool's answer, for the work it does besides `call`. */
+  signal?: AbortSignal
 }
 
 export interface ToolDefinition<NAME extends string = string, INPUT = unknown, OUTPUT = unknown> {
@@ -114,15 +124,16 @@ export function assertUniqueNames(definitions: readonly ToolDefinition[]): void 
 
 const SENTINEL = 'http://api.invalid'
 
-export function bindCaller(caller: ApiCaller): ToolContext {
+export function bindCaller(caller: ApiCaller, signal?: AbortSignal): ToolContext {
   return {
+    signal,
     async call<T>(request: ApiRequest): Promise<T> {
       // The caller carries the end user's credential, so a path must not be able to name another
       // host: '//evil.example', '/\evil.example' and '/\t/evil.example' all resolve to one.
       if (!request.path.startsWith('/') || new URL(request.path, SENTINEL).origin !== SENTINEL) {
         throw new ToolError(`A tool calls an API path, not '${request.path}'`)
       }
-      const response = await caller(request)
+      const response = await caller(request, { signal })
       if (response.status >= 200 && response.status < 300) return response.body as T
       throw new ToolCallError(response)
     }

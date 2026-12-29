@@ -2,7 +2,7 @@
 export function wholeNumber(
   name: string,
   value: number,
-  unit: 'bytes' | 'milliseconds' | 'seconds',
+  unit: 'bytes' | 'milliseconds' | 'seconds' | 'dimensions' | 'rows' | 'calls',
   min = 0,
   max = Number.MAX_SAFE_INTEGER
 ): number {

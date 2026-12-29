@@ -8,6 +8,39 @@
 | `google`   | 10 |
 | `anthropic`| 5 |
 | `ollama`   | 2 |
+| any other  | 2 |
+
+- A limit is a whole number from 1. The guard counts the calls of one process.
+- `maxQueueSize`: 100 calls waiting for each provider; the next one is refused with a `ConcurrencyQueueError`.
+
+## Mailer
+| Setting | Default Value | Limits |
+|---------|---------------|--------|
+| `requireTLS` | `true` with `auth` and without `secure` | |
+| `connectionTimeout` | 10 seconds (`10000` ms) | whole milliseconds, 1 or more |
+| `greetingTimeout` | 10 seconds (`10000` ms) | whole milliseconds, 1 or more |
+| `socketTimeout` | 30 seconds (`30000` ms) | whole milliseconds, 1 or more |
+| `allowFileAndUrlAccess` | `false` | |
+
+## Vector Store (pgvector)
+| Property | Default Value | Limits |
+|----------|---------------|--------|
+| `dimensions` | None: required | whole number from 1 to 16000 |
+| `table`, `schema` | `embeddings`, none | letters, digits and `_`, not a digit first, 63 at most |
+| `k` | 5 | whole number from 1 to 1000 |
+| rows of one INSERT | 500 | |
+
+- The HNSW index covers 4000 dimensions: up to 2000 as `vector`, above as `halfvec` (pgvector 0.7 or later), whose
+  half precision decides the distances too. Above 4000 there is none, and a search reads the whole table.
+- The index is approximate. A search asks it for at least `k` candidates (`hnsw.ef_search`) and, with pgvector 0.8 or
+  later, goes on until `k` rows pass the metadata filter (`hnsw.iterative_scan`), or until `hnsw.max_scan_tuples` rows
+  have been read, 20000 by default. Before 0.8 the filter applies to the candidates only: fewer than `k` rows may
+  come back.
+- A search sets those two for its own statement. Inside a transaction of yours they last until its end.
+- An embedding of zeros is not in a cosine index: a search through the index does not return it.
+- On a table that already holds many rows, `init()` builds the missing indexes with the writes blocked.
+- `init()` sends a statement again when a parallel start created the same object first. Do not run it in an open
+  transaction: there the first failure ends the transaction.
 
 ## Transfer / Upload (Tus.io)
 | Property | Default Limit | Minimum |

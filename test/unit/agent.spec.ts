@@ -158,6 +158,27 @@ describe('AI createAgent with tools from defineTool', () => {
     expect(requests).toEqual([{ method: 'GET', path: '/me' }])
   })
 
+  it("passes the abort of the agent's call to the API call a tool makes, and to the tool", async () => {
+    const controller = new AbortController()
+    const seen: Array<AbortSignal | undefined> = []
+    const caller: ApiCaller = async (_request, options) => {
+      seen.push(options?.signal)
+      controller.abort()
+      return { status: 200, body: null }
+    }
+    const watching = defineTool({
+      ...whoami,
+      execute: (input, context) => {
+        seen.push(context.signal)
+        return whoami.execute(input, context)
+      }
+    })
+    const agent = await createAgent({ name: 'support', model: whoamiModel().model, tools: [watching] })
+    const run = agent.generate({ prompt: 'Who am I?', options: { caller }, abortSignal: controller.signal })
+    await run.catch(() => {}) // how the SDK ends an aborted run is its own business
+    expect(seen.map((signal) => signal?.aborted)).toEqual([true, true])
+  })
+
   it('fails a call without a caller before the model runs', async () => {
     const { model, calls } = whoamiModel()
     const agent = await createAgent({ name: 'support', model, tools: [whoami] })

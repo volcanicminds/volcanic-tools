@@ -103,10 +103,16 @@ interface MailerConfig {
   host: string
   port: number
   secure?: boolean                 // default: port === 465
+  requireTLS?: boolean             // default: true with `auth` and without `secure`
   auth?: { user: string; pass: string }
   defaultFrom?: string
   defaultReplyTo?: string
   tls?: { rejectUnauthorized?: boolean; ciphers?: string }
+  pool?: boolean                   // keep the connections open between messages, default false
+  connectionTimeout?: number       // ms, default 10000
+  greetingTimeout?: number         // ms, default 10000
+  socketTimeout?: number           // ms of silence, default 30000
+  allowFileAndUrlAccess?: boolean  // default false: an attachment's `path` makes the send fail
 }
 
 interface MailAttachment { filename: string; content?: string | Buffer; path?: string; contentType?: string; cid?: string }
@@ -130,13 +136,23 @@ class Mailer {
 }
 ```
 
-- Arrays in `to`, `cc`, `bcc` are joined with `, `.
-- Text fallback: `<br>` becomes a newline, `</p>` two newlines, every other tag is stripped, then trimmed.
-  It does not decode HTML entities and does not sanitize `html`: escape any user data you interpolate.
+- `requireTLS`: the client sends no credentials and no message to a server that does not upgrade the connection
+  with STARTTLS. A relay that takes `auth` in clear needs `requireTLS: false`.
+- `allowFileAndUrlAccess: true` lets a message take content from a file or a URL (an attachment's `path`). Never
+  pass a `path` that comes from a request.
+- Timeouts are whole milliseconds, 1 or more: the constructor throws
+  ``Mailer: `socketTimeout` must be a whole number of milliseconds, from 1 to 2147483647`` (the same for the
+  other two).
+- Arrays in `to`, `cc`, `bcc` go to nodemailer as arrays.
+- Text fallback: a link becomes `text (url)`, or the url alone when the text is the url or empty (`mailto:`
+  without the scheme); `title`, `style` and `script` go with their content, up to the end when they are never
+  closed; `<br>` becomes a newline, `</p>` two newlines, every other tag is stripped; `&amp; &lt; &gt; &quot;
+  &#39; &nbsp;` are decoded, other entities stay; then it is trimmed. It does not sanitize `html`: escape any
+  user data you interpolate.
 - Errors: `send` throws `Error('Email "from" address is required (either in options or config.defaultFrom)')`
-  when neither is set, and wraps a transport failure as `Error('Failed to send email to <to>: <message>')`
-  (the original error is not attached as `cause`). `verifyConnection` never throws: it logs with
-  `console.error` and returns `false`.
+  when neither is set, and wraps a transport failure as `Error('Failed to send email')`, with nodemailer's error
+  as `cause`: the message names no address, the cause may. `verifyConnection` never throws: it writes the failure
+  to the host's logger, or to the console when there is none, and returns `false`.
 - The return value is `unknown`: cast it (`as { messageId?: string }`) before reading fields.
 
 ```typescript
@@ -404,17 +420,19 @@ transfer.onUploadFinish((upload) => {
 ```
 
 Without `@volcanicminds/backend`, mount it on any Node or Fastify server. In Fastify 5 call
-`reply.hijack()` after `handle`, and register a content type parser that leaves the body unread, because
-tus streams it itself:
+`reply.hijack()` after `handle` (on a hijacked reply Fastify answers for no error, so a `handle` that rejects
+would leave the client waiting), register a content type parser that leaves the body unread, because
+tus streams it itself, and authenticate the routes, passing the owner:
 
 ```typescript
 import type { FastifyReply, FastifyRequest } from 'fastify'
 
 async function handler(req: FastifyRequest, reply: FastifyReply) {
-  await transfer.handle(req.raw, reply.raw)
+  await transfer.handle(req.raw, reply.raw, req.user.id)
   reply.hijack() // tus has already written the response
 }
 await fastify.register(async (instance) => {
+  instance.addHook('onRequest', authenticate) // yours: refuses the request, or sets req.user
   instance.addContentTypeParser('*', (_req, _payload, done) => done(null))
   instance.all('/files', handler)
   instance.all('/files/*', handler)
@@ -438,9 +456,9 @@ Wiring of the AI SDK 7 (`ai`). Every function is async because the SDKs are impo
 | `PgVectorStore` | class | pgvector table helper |
 | `defineTool`, `ToolError`, `ToolCallError`, `isToolError` | function, classes, guard | tool contract |
 | `toAiTools`, `callerContext` | functions | tools as an AI SDK tool set, per-call caller |
-| `ApiCaller`, `ApiMethod`, `ApiRequest`, `ApiResponse`, `ToolContext`, `ToolDefinition`, `ToolInputSchema` | types | tool contract |
+| `ApiCaller`, `ApiCallOptions`, `ApiMethod`, `ApiRequest`, `ApiResponse`, `ToolContext`, `ToolDefinition`, `ToolInputSchema` | types | tool contract |
 | `AiTools`, `AiCallerContext`, `CallerContext` | types | tool set typing |
-| `ModelConfig`, `AgentConfig`, `ProviderName`, `ConcurrencyConfig`, `EmbedderConfig`, `VectorDistance`, `VectorStoreConfig`, `VectorMatch` | types | configs |
+| `ModelConfig`, `AgentConfig`, `ProviderName`, `ConcurrencyConfig`, `ConcurrencyOptions`, `EmbedderConfig`, `EmbedOptions`, `EmbedManyOptions`, `VectorDistance`, `VectorStoreConfig`, `VectorRow`, `VectorSearchOptions`, `VectorMatch` | types | configs |
 
 `CallerAgentConfig` and `NoTools` (in `lib/ai/types.ts`) are used by `createAgent`'s overloads but are not
 exported from `/ai`.
@@ -532,20 +550,23 @@ const { text } = await auditor.generate({ prompt: 'Check invoice 42' })
 ### `ConcurrencyGuard`
 
 ```typescript
-interface ConcurrencyConfig { [provider: string]: number }
+interface ConcurrencyConfig { [provider: string]: number }   // whole numbers from 1
+interface ConcurrencyOptions { maxQueueSize?: number }       // waiters per provider, default 100, 0 never waits
 class ConcurrencyGuard {
-  constructor(customLimits?: ConcurrencyConfig)   // merged over the defaults
-  acquire(provider: string): Promise<void>        // waits in a FIFO queue when the limit is reached
-  release(provider: string): void                 // call in finally; unknown provider is a no-op
-  run<T>(provider: string, task: () => Promise<T>): Promise<T>  // acquire, task, release
+  constructor(customLimits?: ConcurrencyConfig, options?: ConcurrencyOptions)   // limits merged over the defaults
+  // waits in a FIFO queue when the limit is reached; resolves with the function that releases the slot
+  acquire(provider: string, options?: { signal?: AbortSignal }): Promise<() => void>
+  run<T>(provider: string, task: () => Promise<T>, options?: { signal?: AbortSignal }): Promise<T>
 }
 class ConcurrencyQueueError extends Error {}     // name 'ConcurrencyQueueError'
 ```
 
 - Defaults: `openai` 5, `mistral` 10, `google` 10, `anthropic` 5, `ollama` 2; any other provider name 2.
-  Provider names are lower-cased. A limit of `0` falls back to 2.
-- Each provider queue holds at most 100 waiters; the 101st `acquire` throws
-  `ConcurrencyQueueError('Queue size limit of 100 reached')`.
+  Provider names are lower-cased. The constructor refuses any other limit:
+  `ConcurrencyGuard: the limit of '<provider>' must be a whole number of calls, 1 or more`.
+- A full queue refuses the call with `ConcurrencyQueueError('Queue size limit of 100 reached')`.
+- Releasing twice frees one slot. When `signal` aborts, a waiting call leaves the queue and rejects with the
+  signal's reason; once the slot is taken the signal does nothing, so pass it to the model call too.
 - The guard is in-process only and is not applied automatically by `createModel` or `createAgent`: wrap
   the calls yourself, sharing one guard instance.
 
@@ -554,6 +575,17 @@ import { ConcurrencyGuard } from '@volcanicminds/tools/ai'
 
 const guard = new ConcurrencyGuard({ ollama: 1 })
 const result = await guard.run('openai', () => auditor.generate({ prompt: 'Check invoice 42' }))
+```
+
+`run` releases when its promise settles, and `streamText` returns before the model has answered: a stream takes
+the slot with `acquire`. Release in the `finally` of the loop that reads it, or, when the response goes to the
+framework, from the callbacks and from the signal. `onEnd` runs at the end, also after an error in mid-stream;
+`onError` alone when the model refuses the request; `onAbort` on an abort; none for a stream nobody reads.
+
+```typescript
+const release = await guard.acquire('openai', { signal })   // signal: aborts when the client goes away
+signal.addEventListener('abort', release, { once: true })
+const stream = streamText({ model, prompt, abortSignal: signal, onEnd: release, onError: release, onAbort: release })
 ```
 
 ### Telemetry
@@ -584,8 +616,12 @@ const agent = await createAgent({ name: 'auditor', model, telemetry: { recordInp
 interface EmbedderConfig { provider?: ProviderName; model?: string; apiKey?: string; baseUrl?: string }
 
 function createEmbedder(config?: EmbedderConfig): Promise<EmbeddingModel>
-function embedText(text: string, modelOrConfig?: EmbeddingModel | EmbedderConfig): Promise<number[]>
-function embedTexts(texts: string[], modelOrConfig?: EmbeddingModel | EmbedderConfig): Promise<number[][]>
+// The options of the SDK's embed and embedMany, forwarded as they are
+interface EmbedOptions { abortSignal?: AbortSignal; maxRetries?: number; providerOptions?: ProviderOptions }
+interface EmbedManyOptions extends EmbedOptions { maxParallelCalls?: number }
+
+function embedText(text: string, modelOrConfig?: EmbeddingModel | EmbedderConfig, options?: EmbedOptions): Promise<number[]>
+function embedTexts(texts: string[], modelOrConfig?: EmbeddingModel | EmbedderConfig, options?: EmbedManyOptions): Promise<number[][]>
 ```
 
 - Providers: `openai`, `mistral`, `google`, `ollama`. `anthropic` throws
@@ -594,6 +630,8 @@ function embedTexts(texts: string[], modelOrConfig?: EmbeddingModel | EmbedderCo
   `Unsupported AI Provider: <x>`, `Embedding model name is required for provider <x>`, `Missing API Key for <x>`.
 - `embedText` and `embedTexts` accept a ready model (an object with a string `modelId`) or a config; they
   call the SDK's `embed` and `embedMany`. Pass a model created once to avoid re-resolving it per call.
+- A model given as a string throws `Embedding model '<x>' is a string: pass a model object or a config
+  ({ provider, model })`.
 
 ```typescript
 import { createEmbedder, embedText, embedTexts } from '@volcanicminds/tools/ai'
@@ -613,33 +651,54 @@ type VectorDistance = 'l2' | 'cosine' | 'ip'      // operators <->, <=>, <#> (ne
 interface VectorStoreConfig {
   query: (sql: string, params?: unknown[]) => Promise<any>
   table?: string              // default 'embeddings'
-  dimensions: number          // must match the embedding model
+  dimensions: number          // must match the embedding model, from 1 to 16000
   distance?: VectorDistance   // default 'cosine'
   schema?: string             // optional schema qualifier
 }
+interface VectorRow { id: string; content: string; embedding: number[]; metadata?: Record<string, unknown> }
+interface VectorSearchOptions { metadata?: Record<string, unknown> }   // only the rows whose metadata contains it
 interface VectorMatch { id: string; content: string; metadata: Record<string, unknown> | null; distance: number }
 
 class PgVectorStore {
   constructor(config: VectorStoreConfig)
-  init(): Promise<void>       // CREATE EXTENSION IF NOT EXISTS vector; CREATE SCHEMA (if schema); CREATE TABLE IF NOT EXISTS
+  init(): Promise<void>       // extension, schema (if set), table, indexes, each IF NOT EXISTS
   upsert(id: string, content: string, embedding: number[], metadata?: Record<string, unknown>): Promise<void>
-  upsertMany(rows: Array<{ id: string; content: string; embedding: number[]; metadata?: Record<string, unknown> }>): Promise<void>
-  search(embedding: number[], k?: number): Promise<VectorMatch[]>   // k default 5, nearest first
+  upsertMany(rows: VectorRow[]): Promise<void>
+  // k default 5, from 1 to 1000; nearest first, equal distances by id
+  search(embedding: number[], k?: number, options?: VectorSearchOptions): Promise<VectorMatch[]>
   delete(id: string): Promise<void>
   count(): Promise<number>
 }
 ```
 
 - Table: `id text PRIMARY KEY, content text NOT NULL, metadata jsonb, embedding vector(<dimensions>) NOT NULL`.
-  No index is created; add an HNSW or IVFFlat index yourself for large tables.
-- `upsert` is `INSERT ... ON CONFLICT (id) DO UPDATE`; `upsertMany` runs one statement per row, not in a
-  transaction.
-- Errors: the constructor throws without `query` or with `dimensions < 1`; `upsert` and `search` throw
-  `PgVectorStore: embedding length <n> does not match configured dimensions <d>`; SQL errors propagate.
-- `table` and `schema` are interpolated as double-quoted identifiers without escaping: pass trusted
-  constants only, never request input.
-- `vector(n)` and `::vector` are written unqualified, so the `vector` type must resolve through the
-  connection's `search_path`.
+- Indexes: HNSW for the configured distance (`<table>_embedding_<distance>_idx`) and GIN `jsonb_path_ops` on
+  `metadata` (`<table>_metadata_idx`). Up to 2000 dimensions the HNSW index is on the column; from 2001 to 4000 on
+  `embedding::halfvec(n)`, which the search orders by too (pgvector 0.7 or later); above 4000 there is none and a
+  search reads the whole table. A store searching by another distance than the one `init()` ran with finds no
+  index for it.
+- Extension: `init()` creates it in `public`. Every statement names the schema the extension is in, read once per
+  store on first use, so the store works whatever the `search_path`, and without `init()` when another process ran
+  it. An extension in a schema the role has no USAGE on is refused, with the fix in the message
+  (`ALTER EXTENSION vector SET SCHEMA public`). One in another tenant's schema that the role can use works, but
+  dropping that schema drops every vector column of the database: keep it in `public`.
+- `query` gets one statement a call, with the placeholders `$1`, `$2` in ascending order, each written once: an
+  executor for a driver with another syntax may split the text on them and interleave the parameters.
+- `init()` can run in several processes at once: a statement that fails with 23505, 42P07 or 42710 (also as the
+  error's `cause`) is sent once more. Do not run it in an open transaction, which the first failure ends.
+- `search` with `metadata` matches by containment (`metadata @> filter`). A filter with an `undefined` value throws,
+  because JSON would drop it and widen the search. Each search sets `hnsw.ef_search` to at least `k` and, with
+  pgvector 0.8 or later, `hnsw.iterative_scan`, inside the statement: both last until the end of the transaction.
+  Limits in `docs/limits.md`.
+- `upsert` is `INSERT ... ON CONFLICT (id) DO UPDATE`; `upsertMany` writes 500 rows a statement, checks every
+  embedding before the first one, keeps the last row of a repeated `id`, and sends nothing for an empty list. Each
+  statement is atomic, the whole call is not.
+- Errors: the constructor throws without `query`, with a `table` or `schema` that does not match
+  `/^[a-z_][a-z0-9_]{0,62}$/i`, and with `dimensions` out of range; `upsert` and `search` throw
+  `PgVectorStore: embedding length <n> does not match configured dimensions <d>`, or name the index of a value that
+  is not a finite number; `init()` throws when the table holds embeddings of another size, naming both; without the
+  extension the other methods throw `PgVectorStore: the database has no \`vector\` extension, run init() first`; SQL
+  errors propagate.
 - The database needs the pgvector extension available. `@volcanicminds/backend` 5 opens PGlite without
   extensions, so its embedded engine cannot run `init()`; use a Postgres server with pgvector, or a PGlite
   you create with `extensions: { vector }` from `@electric-sql/pglite-pgvector`.
@@ -667,8 +726,9 @@ type ToolInputSchema<INPUT = unknown> = StandardSchemaV1<unknown, INPUT> & Stand
 type ApiMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 interface ApiRequest { method: ApiMethod; path: string; query?: Record<string, string>; body?: unknown }
 interface ApiResponse { status: number; body: unknown }
-type ApiCaller = (request: ApiRequest) => Promise<ApiResponse>
-interface ToolContext { call: <T = unknown>(request: ApiRequest) => Promise<T> }
+interface ApiCallOptions { signal?: AbortSignal }
+type ApiCaller = (request: ApiRequest, options?: ApiCallOptions) => Promise<ApiResponse>
+interface ToolContext { call: <T = unknown>(request: ApiRequest) => Promise<T>; signal?: AbortSignal }
 interface ToolDefinition<NAME extends string = string, INPUT = unknown, OUTPUT = unknown> {
   readonly name: NAME
   readonly description: string
@@ -698,6 +758,8 @@ function callerContext<const DEFS extends readonly ToolDefinition[]>(definitions
   (`//host`, `/\host`) throws a `ToolError` before the caller runs. A 2xx resolves with `body`; any other
   status throws `ToolCallError`, whose message is `<code>: <message>` from the response body (or
   `HTTP <status>`), with `status` and `code` set.
+- Abort: `signal` aborts with the agent's call (`abortSignal`) or with the MCP request. `call` hands it to the
+  caller by itself; `execute` gets it as `context.signal` for any other work it does.
 - Error exposure: a `ToolError` (including `ToolCallError`) reaches the model or the MCP client with its
   message. Any other thrown error becomes `ToolError("Tool '<name>' failed")` with the original as `cause`.
 - `isToolError` checks a `Symbol.for('volcanicminds.tools.ToolError')` brand, so it works across two copies
@@ -739,8 +801,9 @@ const answer = await sales.generate({ prompt, options: { caller } })
 A stateless MCP server over Streamable HTTP, built on `createMcpHandler` of `@modelcontextprotocol/server` 2,
 serving tools from `defineTool`. Install `@modelcontextprotocol/server`; `ai` is not needed.
 
-Exports: `createMcpHandler`; types `McpHandlerConfig`, `McpRequestOptions`, `McpHandler`; re-exported from
-the tool contract: `defineTool`, `ToolError`, `ToolCallError`, `isToolError`, types `ApiCaller`, `ApiMethod`,
+Exports: `createMcpHandler`, `injectCaller`, `toWebRequest`, `originsFromList`; types `McpHandlerConfig`,
+`McpRequestOptions`, `McpHandler`, `InjectableRequest`, `IncomingWebRequest`; re-exported from the tool contract:
+`defineTool`, `ToolError`, `ToolCallError`, `isToolError`, types `ApiCaller`, `ApiCallOptions`, `ApiMethod`,
 `ApiRequest`, `ApiResponse`, `ToolContext`, `ToolDefinition`, `ToolInputSchema`.
 
 ```typescript
@@ -757,11 +820,25 @@ interface McpHandler {
   close(): Promise<void>
 }
 function createMcpHandler(config: McpHandlerConfig): Promise<McpHandler>
+
+// For a Fastify 5 route; both types are the members read, which a FastifyRequest has
+function injectCaller(request: InjectableRequest): ApiCaller      // headers, ip, server.inject
+function toWebRequest(request: IncomingWebRequest): Request       // headers, method, url, protocol, host, raw.socket
+function originsFromList(text: string | undefined): string[]      // 'https://a.example, https://b.example'
 ```
 
 - Web standard: the application converts its request to a `Request` (method, absolute URL, headers) and
   sends back the `Response`. Pass a body the framework already parsed as `parsedBody`. Fastify 5
   `reply.send()` accepts a web `Response` as it is.
+- `injectCaller` calls the API through `server.inject` with the request's `cookie` and `authorization` headers and
+  no other, `remoteAddress` set to the client's address, and the tool's signal. A JSON answer is parsed, any other
+  is text, an empty one `null`.
+- `toWebRequest` leaves out `cookie`, `authorization` and the headers of the message framing, so the MCP server
+  holds no credential. Its signal aborts when the client's connection closes; behind a proxy, when the proxy
+  closes it.
+- `originsFromList` drops the blanks and `*`: a list with nothing else admits no browser.
+- A request whose signal has already aborted gets 499 and runs no tool. When the client goes away while a tool
+  runs, `onError` receives the abort its API call fails with.
 - No authentication inside: mount it on an authenticated route of your own and pass, per request, the
   `caller` for that user. The caller reaches the tools through `AsyncLocalStorage`.
 - Origin check (DNS rebinding defense): a request whose `Origin` header is not in `allowedOrigins` gets
@@ -772,21 +849,23 @@ function createMcpHandler(config: McpHandlerConfig): Promise<McpHandler>
 - Tool results are returned as one text content item (strings as they are, anything else
   `JSON.stringify`). A failing tool returns `isError: true` with the `ToolError` message; `onError` receives
   the error's `cause` when it has one, which is always the case when the tool threw something other than a
-  `ToolError` (the original error).
+  `ToolError` (the original error). An output that `JSON.stringify` cannot write (a cycle, a `bigint`, a function)
+  is such a failure: the client gets `Tool '<name>' failed`, `onError` the original error.
 - Duplicate tool names throw at creation.
 
 ```typescript
-import { createMcpHandler } from '@volcanicminds/tools/mcp'
+import { createMcpHandler, injectCaller, originsFromList, toWebRequest } from '@volcanicminds/tools/mcp'
 
 const mcp = await createMcpHandler({
   name: 'sales',
   version: '1.0.0',
   tools,
-  allowedOrigins: ['https://console.example.com'],
+  allowedOrigins: originsFromList(process.env.CORS_ORIGINS),
   onError: (error, tool) => log.error({ error, tool }, 'tool failed')
 })
-// inside your authenticated route
-const response = await mcp.fetch(request, { caller, parsedBody: req.body })
+// inside your authenticated Fastify route
+const response = await mcp.fetch(toWebRequest(req), { caller: injectCaller(req), parsedBody: req.body })
+return reply.send(response)
 ```
 
 ---
@@ -848,23 +927,11 @@ await startServer({ ...layer, mfaManager, challengeDeliveryManager, transferMana
   container (`access` from `@volcanicminds/backend/db`, `dataContext` from `@volcanicminds/backend`):
   `new PgVectorStore({ query: (sql, params) => access(dataContext(req)).raw.query(sql, params), dimensions: 1536 })`.
   On a tenant handle with the `schema` strategy each statement runs with `SET LOCAL search_path` set to the
-  tenant schema only, so the `vector` type must be resolvable from there (see `PgVectorStore`). Create the
-  table and the extension in a migration or at startup, not per request.
-- Tools and MCP: the backend knows nothing about MCP or agents. A caller that acts as the request's user can
-  replay the request's own credential through `server.inject` (cookie in `COOKIE` mode, `authorization`
-  in `BEARER` mode):
-
-```typescript
-import type { ApiCaller } from '@volcanicminds/tools/ai'
-
-const callerFor = (req: FastifyRequest): ApiCaller => async ({ method, path, query, body }) => {
-  const response = await server.inject({
-    method, url: path, query, payload: body as object | undefined,
-    headers: { cookie: req.headers.cookie ?? '' }
-  })
-  return { status: response.statusCode, body: response.body ? response.json() : null }
-}
-```
+  tenant schema only: the table resolves there, and the store names the schema of the extension itself. Run
+  `init()` at startup or when the tenant is created, not per request.
+- Tools and MCP: the backend knows nothing about MCP or agents. `injectCaller(req)` from
+  `@volcanicminds/tools/mcp` is the caller that acts as the request's user, for an agent too: it replays the
+  request's own credential through `server.inject` (cookie in `COOKIE` mode, `authorization` in `BEARER` mode).
 
 - Telemetry: `preload()` starts the OpenTelemetry SDK from the `OTEL_*` variables; AI spans from this
   package join it when `@ai-sdk/otel` is installed.
@@ -877,6 +944,9 @@ const callerFor = (req: FastifyRequest): ApiCaller => async ({ method, path, que
 | mfa | secret size | 20 bytes |
 | mfa | verification `window` | 1 (about +/- 30 s) |
 | mailer | `secure` | `port === 465` |
+| mailer | `requireTLS` | `true` with `auth` and without `secure` |
+| mailer | connection, greeting, socket timeout | 10 s, 10 s, 30 s |
+| mailer | files and URLs as content | refused |
 | storage | `region`, addressing, `useSSL` | `us-east-1`, path style, `true` |
 | storage | `partSize` | 16 MiB, two parts at once (minimum 5 MiB) |
 | storage | signed URL `expiry` | 900 s (15 min), at most 604800 s (7 days) |
@@ -885,8 +955,8 @@ const callerFor = (req: FastifyRequest): ApiCaller => async ({ method, path, que
 | transfer | `locker` | in the memory of the process |
 | transfer | S3 `region`, addressing, `useSSL` | `us-east-1`, path style, `true` |
 | ai | concurrency | openai 5, mistral 10, google 10, anthropic 5, ollama 2, other 2 |
-| ai | concurrency queue | 100 waiters per provider |
-| ai | `PgVectorStore` | table `embeddings`, distance `cosine`, `k` 5 |
+| ai | concurrency queue (`maxQueueSize`) | 100 waiters per provider |
+| ai | `PgVectorStore` | table `embeddings`, distance `cosine`, `k` 5 (at most 1000), 500 rows an INSERT |
 
 ## Not in this package
 

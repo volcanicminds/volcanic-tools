@@ -1,5 +1,5 @@
 import type { EmbeddingModel } from 'ai'
-import type { EmbedderConfig, ProviderName } from './types.js'
+import type { EmbedderConfig, EmbedManyOptions, EmbedOptions, ProviderName } from './types.js'
 import { loadProvider } from './provider.js'
 import { ensureTelemetry } from './telemetry.js'
 
@@ -55,11 +55,12 @@ export async function createEmbedder(config?: EmbedderConfig): Promise<Embedding
  */
 export async function embedText(
   text: string,
-  modelOrConfig?: EmbeddingModel | EmbedderConfig
+  modelOrConfig?: EmbeddingModel | EmbedderConfig,
+  options?: EmbedOptions
 ): Promise<number[]> {
   const { embed } = await import('ai')
   const model = await toModel(modelOrConfig)
-  const { embedding } = await embed({ model, value: text })
+  const { embedding } = await embed({ ...options, model, value: text })
   return embedding
 }
 
@@ -68,17 +69,23 @@ export async function embedText(
  */
 export async function embedTexts(
   texts: string[],
-  modelOrConfig?: EmbeddingModel | EmbedderConfig
+  modelOrConfig?: EmbeddingModel | EmbedderConfig,
+  options?: EmbedManyOptions
 ): Promise<number[][]> {
   const { embedMany } = await import('ai')
   const model = await toModel(modelOrConfig)
-  const { embeddings } = await embedMany({ model, values: texts })
+  const { embeddings } = await embedMany({ ...options, model, values: texts })
   return embeddings
 }
 
 async function toModel(
   modelOrConfig?: EmbeddingModel | EmbedderConfig
 ): Promise<EmbeddingModel> {
+  // The SDK's type admits a model id, which names no provider of ours. Read as a config it would embed
+  // with the environment's model, and vectors of two models do not compare.
+  if (typeof modelOrConfig === 'string') {
+    throw new Error(`Embedding model '${modelOrConfig}' is a string: pass a model object or a config ({ provider, model })`)
+  }
   await ensureTelemetry()
   // A ready EmbeddingModel is an object exposing specificationVersion/modelId;
   // anything else is treated as config.

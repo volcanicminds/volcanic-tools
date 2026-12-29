@@ -81,7 +81,7 @@ const currentToken = mfa.generateToken(setup.secret)
 
 ### Mailer
 
-A wrapper around `nodemailer` designed for simplicity and configuration injection. It automatically handles HTML-to-Text conversion if the text body is missing.
+A wrapper around `nodemailer` designed for simplicity and configuration injection. It writes the text body from the HTML one when it is missing.
 
 #### Configuration & Initialization
 
@@ -106,6 +106,13 @@ const isConnected = await mailer.verifyConnection()
 if (isConnected) console.log('SMTP Ready')
 ```
 
+- **TLS:** with `auth` on a connection that is not `secure`, `requireTLS` is on: a server that offers no STARTTLS
+  gets no password, and the send fails. A relay in clear on a trusted network needs `requireTLS: false`.
+- **Timeouts:** `connectionTimeout` and `greetingTimeout` are 10 seconds, `socketTimeout` 30, all in milliseconds.
+- **Pool:** `pool: true` keeps the connections open between messages.
+- **Files and URLs:** a message cannot take content from a file or a URL, so an attachment with a `path` makes the
+  send fail. `allowFileAndUrlAccess: true` opens both: never pass a `path` that comes from a request.
+
 #### Sending Emails
 
 ```typescript
@@ -118,8 +125,8 @@ try {
     cc: ['manager@destination.com'],
     subject: 'Welcome to Volcanic Tools',
 
-    // Text version is automatically generated from HTML if omitted,
-    // converting <br> to newlines and stripping tags.
+    // Text version is automatically generated from HTML if omitted: a link becomes
+    // `text (url)`, <br> a newline, and the tags go.
     text: 'Hello, World! Welcome aboard.',
     html: '<p>Hello, <strong>World</strong>!<br/>Welcome aboard.</p>',
 
@@ -133,7 +140,8 @@ try {
 
   console.log('Message sent: %s', info.messageId)
 } catch (error) {
-  console.error('Error sending email:', error)
+  // 'Failed to send email', without the address; what nodemailer raised is in error.cause
+  console.error(error)
 }
 ```
 
@@ -280,14 +288,26 @@ upload the store refuses to delete, and reject at the end with an `AggregateErro
 The `transfer` instance exposes a standard Node.js request handler (`handle`). You can use it within a Fastify route or raw Node server.
 
 ```typescript
-// Fastify Example
-fastify.all('/files/*', async (req, reply) => {
-  // Pass the raw Node.js request/response objects to Tus
-  await transfer.handle(req.raw, reply.raw)
-  // Prevent Fastify from sending a response, Tus handles it
-  reply.sent = true
+// Fastify 5, with the uploads in a scope of their own
+await fastify.register(async (uploads) => {
+  // tus reads the body itself: Fastify must leave it in the socket
+  uploads.addContentTypeParser('application/offset+octet-stream', (_req, _payload, done) => done(null))
+  // Your authentication: it refuses the request, or sets req.user
+  uploads.addHook('onRequest', authenticate)
+
+  const serve = async (req, reply) => {
+    // The raw request and response, and the owner the upload is bound to
+    await transfer.handle(req.raw, reply.raw, req.user.id)
+    // tus has answered: Fastify sends nothing
+    reply.hijack()
+  }
+  uploads.all('/files', serve) // creates an upload
+  uploads.all('/files/*', serve) // the upload itself
 })
 ```
+
+Call `reply.hijack()` after `handle`, not before: on a hijacked reply Fastify answers for no error, and a `handle`
+that rejects would leave the client waiting. `@volcanicminds/backend` mounts the endpoint by itself.
 
 #### Events
 
@@ -345,7 +365,7 @@ const model = await createModel()
 const agent = await createAgent({
   name: 'auditor',
   instructions: 'You are an auditor.',
-  model, // or a config: { provider: 'openai', model: 'gpt-4o' }
+  model, // or a config: { provider: 'openai', model: '<model-id>' }
   tools: {
     invoice: tool({
       description: 'An invoice by number',
@@ -358,10 +378,33 @@ const { text } = await agent.generate({ prompt: 'Check invoice 42' })
 
 // 3. Concurrency Control
 const guard = new ConcurrencyGuard()
-await guard.run('openai', async () => {
-  // critical section
-})
+await guard.run('openai', () => agent.generate({ prompt: 'Check invoice 42' }))
 ```
+
+`run` gives the slot back when its promise settles. A stream outlives that promise, so it takes the slot with
+`acquire`, which resolves with the function that releases it, and gives it back when the stream is over:
+
+```typescript
+const release = await guard.acquire('openai', { signal }) // signal: aborts when the client goes away
+try {
+  const result = streamText({ model, prompt, abortSignal: signal })
+  for await (const text of result.textStream) send(text)
+} finally {
+  release() // calling it twice is harmless
+}
+```
+
+Where the response is handed to the framework and nobody loops over it, release from the callbacks of `streamText`
+and from the signal, because no callback runs for a stream that nobody reads, not even when it aborts:
+
+```typescript
+const release = await guard.acquire('openai', { signal })
+signal.addEventListener('abort', release, { once: true })
+const result = streamText({ model, prompt, abortSignal: signal, onEnd: release, onError: release, onAbort: release })
+```
+
+A call waiting in the queue leaves it when `signal` aborts. Limits are whole numbers from 1, and 100 calls may wait
+for each provider (`new ConcurrencyGuard({ ollama: 1 }, { maxQueueSize: 20 })`).
 
 **Installation:**
 
@@ -454,10 +497,16 @@ const listVehicles = defineTool({
 const tools = [listVehicles] as const
 const aiTools = toAiTools(tools) // once, at startup: the tool set holds no identity
 
-// Per request: the API as the person behind it, here through Fastify's inject with their own cookie.
-const caller: ApiCaller = async ({ method, path, query, body }) => {
-  const response = await server.inject({ method, url: path, query, payload: body as object | undefined, headers: { cookie: req.headers.cookie } })
-  return { status: response.statusCode, body: response.body ? response.json() : null }
+// Per request: the API as the person behind it, here over HTTP with their own token. In a Fastify
+// route, `injectCaller(req)` of `@volcanicminds/tools/mcp` does it without leaving the process.
+const caller: ApiCaller = async ({ method, path, query, body }, { signal } = {}) => {
+  const response = await fetch(`${api}${path}?${new URLSearchParams(query)}`, {
+    method,
+    headers: { authorization, 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal
+  })
+  return { status: response.status, body: await response.json().catch(() => null) }
 }
 const { text } = await generateText({ model, tools: aiTools, toolsContext: callerContext(tools, caller), prompt })
 ```
@@ -485,19 +534,27 @@ SDK tools (a record), not both.
 The same tools over MCP, mounted by the application on one of its own authenticated routes:
 
 ```typescript
-import { createMcpHandler } from '@volcanicminds/tools/mcp'
+import { createMcpHandler, injectCaller, originsFromList, toWebRequest } from '@volcanicminds/tools/mcp'
 
 const mcp = await createMcpHandler({
   name: 'sales',
   version: '1.0.0',
   tools,
-  allowedOrigins: ['https://console.example.com'], // browsers; a client that sends no Origin always passes
+  allowedOrigins: originsFromList(process.env.CORS_ORIGINS), // browsers; a client that sends no Origin always passes
   onError: (error, tool) => log.error({ error, tool })
 })
 
-// In the route, per request: a web-standard Request in, a Response out.
-const response = await mcp.fetch(request, { caller, parsedBody: req.body })
+// In the authenticated Fastify 5 route, per request: a web-standard Request in, a Response out.
+const response = await mcp.fetch(toWebRequest(req), { caller: injectCaller(req), parsedBody: req.body })
+return reply.send(response)
 ```
+
+The three helpers read a Fastify request without importing Fastify:
+
+- `injectCaller(request)` is an `ApiCaller` through `server.inject`, with the person's `cookie` and `authorization`
+  headers and nothing else of the request; the API sees the address of the client.
+- `toWebRequest(request)` leaves those two headers out, and its signal aborts when the client's connection closes.
+- `originsFromList(text)` splits a comma separated list and drops the blanks and `*`.
 
 Things to know:
 
@@ -508,7 +565,10 @@ Things to know:
   API's `code` (`STEP_UP_REQUIRED: Recent authentication required`).
 - Errors: the message of a `ToolError` (and `ToolCallError`) reaches the model or the MCP client as it is. Any
   other error becomes "Tool '<name>' failed", so no internal detail leaks; the original is the error's `cause` for
-  the AI SDK and goes to `onError` for MCP.
+  the AI SDK and goes to `onError` for MCP. Over MCP an output that JSON cannot write (a cycle, a `bigint`) is such
+  an error.
+- Abort: when the agent's call aborts (`abortSignal`) or the MCP client goes away, `call` tells the caller through
+  its second argument, `{ signal }`. A tool that does other work finds the same `signal` next to `call`.
 - The MCP server is stateless Streamable HTTP, built on `createMcpHandler` of `@modelcontextprotocol/server` 2: a
   server per request, with the caller carried to the tools through `AsyncLocalStorage`. It checks no credential:
   the route that mounts it authenticates the request and builds the caller.
@@ -537,7 +597,8 @@ import { createEmbedder, embedText, PgVectorStore } from '@volcanicminds/tools/a
 // 1. Embeddings — provider/model resolved from config or env
 //    (AI_EMBEDDING_PROVIDER falls back to AI_PROVIDER; e.g. OPENAI_EMBEDDING_MODEL).
 const vector = await embedText('hello world')               // number[]
-// const embedder = await createEmbedder({ provider: 'openai', model: 'text-embedding-3-small' })
+// const embedder = await createEmbedder({ provider: 'openai', model: 'your-embedding-model' })
+// await embedTexts(texts, embedder, { abortSignal, maxRetries: 5, maxParallelCalls: 2 })   // the SDK's own options
 
 // 2. Vector store — works on Postgres or embedded PGlite unchanged
 const store = new PgVectorStore({
@@ -548,11 +609,24 @@ const store = new PgVectorStore({
   // schema: 'tenant_a'                                      // optional, for multi-tenant isolation
 })
 
-await store.init()                                          // CREATE EXTENSION vector + table (idempotent)
+await store.init()                                          // extension, table and indexes (idempotent)
 await store.upsert('doc-1', 'the text', vector, { source: 'docs' })
-const matches = await store.search(await embedText('a query'), 5)
-//   -> [{ id, content, metadata, distance }, ...] nearest first
+const matches = await store.search(await embedText('a query'), 5, { metadata: { source: 'docs' } })
+//   -> [{ id, content, metadata, distance }, ...] nearest first, only the rows whose metadata contains the filter
 ```
+
+Things to know:
+
+- `init()` creates an HNSW index for the configured distance, up to 4000 dimensions (above 2000 in half precision,
+  which needs pgvector 0.7), and a GIN index on `metadata`. Above 4000 dimensions pgvector has no HNSW index for
+  these vectors, so a search reads the whole table.
+- The extension goes in the schema `public`, and every statement names its schema: the store works on a connection
+  whose `search_path` holds one tenant only. Keep the extension out of the tenants' schemas, because dropping its
+  schema drops every vector column of the database: `ALTER EXTENSION vector SET SCHEMA public` moves it.
+- A table made for another number of dimensions is refused by `init()`: recreate it.
+- `upsertMany` writes 500 rows a statement, checks every embedding before the first one, and keeps the last row of
+  a repeated `id`. Each statement is atomic, the whole call is not.
+- `k` goes from 1 to 1000. The filter needs pgvector 0.8 to fill `k` when few rows match; see `docs/limits.md`.
 
 **Installation:** the store itself needs only your DB executor. For embeddings install `ai` + a provider SDK
 (see below). To back it with embedded PGlite use the backend's `type: 'pglite'` engine (`vector: true`) — see
@@ -560,14 +634,14 @@ const matches = await store.search(await embedText('a query'), 5)
 
 ### Advanced Model Examples
 
-#### 1. Anthropic (Claude 3.5 Sonnet)
+#### 1. Anthropic (Claude)
 
 Configured via Environment Variables:
 
 ```bash
 AI_PROVIDER=anthropic
 ANTHROPIC_API_KEY=sk-ant-...
-ANTHROPIC_MODEL=claude-3-5-sonnet-20240620
+ANTHROPIC_MODEL=<model-id>
 ```
 
 Or explicit configuration:
@@ -576,18 +650,18 @@ Or explicit configuration:
 const model = await createModel({
   provider: 'anthropic',
   apiKey: 'sk-ant-...',
-  model: 'claude-3-5-sonnet-20240620'
+  model: '<model-id>'
 })
 ```
 
-#### 2. Google (Gemini 1.5 Pro)
+#### 2. Google (Gemini)
 
 Configured via Environment Variables:
 
 ```bash
 AI_PROVIDER=google
 GOOGLE_API_KEY=AIza...
-GOOGLE_MODEL=models/gemini-1.5-pro-latest
+GOOGLE_MODEL=<model-id>
 ```
 
 Or explicit configuration:
@@ -596,18 +670,18 @@ Or explicit configuration:
 const model = await createModel({
   provider: 'google',
   apiKey: 'AIza...',
-  model: 'models/gemini-1.5-pro-latest'
+  model: '<model-id>'
 })
 ```
 
-#### 3. Ollama (Llama 3 Local)
+#### 3. Ollama (local)
 
 Configured via Environment Variables:
 
 ```bash
 AI_PROVIDER=ollama
 OLLAMA_BASE_URL=http://localhost:11434/api
-OLLAMA_MODEL=llama3
+OLLAMA_MODEL=<model-id>
 ```
 
 Or explicit configuration:
@@ -616,6 +690,6 @@ Or explicit configuration:
 const model = await createModel({
   provider: 'ollama',
   baseUrl: 'http://localhost:11434/api',
-  model: 'llama3'
+  model: '<model-id>'
 })
 ```

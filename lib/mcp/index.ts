@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import type { CallToolResult } from '@modelcontextprotocol/server'
+import type { CallToolResult, ServerContext } from '@modelcontextprotocol/server'
 import { assertUniqueNames, bindCaller, runTool, type ApiCaller, type ToolDefinition } from '../ai/tool.js'
 
 // The contract, from here too: a server that has no agent need not import `./ai`.
 export { defineTool, ToolError, ToolCallError, isToolError } from '../ai/tool.js'
-export type { ApiCaller, ApiMethod, ApiRequest, ApiResponse, ToolContext, ToolDefinition, ToolInputSchema } from '../ai/tool.js'
+export type { ApiCaller, ApiCallOptions, ApiMethod, ApiRequest, ApiResponse, ToolContext, ToolDefinition, ToolInputSchema } from '../ai/tool.js'
+export { injectCaller, toWebRequest, originsFromList } from './request.js'
+export type { InjectableRequest, IncomingWebRequest } from './request.js'
 
 export interface McpHandlerConfig {
   name: string // announced to the client at initialization
@@ -17,7 +19,10 @@ export interface McpHandlerConfig {
    * admits no browser.
    */
   allowedOrigins: readonly string[]
-  /** Receives what a tool threw before the client got "Tool '<name>' failed" in its place. */
+  /**
+   * Receives what a tool threw, or why its output could not be written as text, before the client got
+   * "Tool '<name>' failed" in its place.
+   */
   onError?: (error: unknown, tool: string) => void
 }
 
@@ -35,7 +40,15 @@ export interface McpHandler {
 }
 
 function toText(output: unknown): string {
-  return typeof output === 'string' ? output : JSON.stringify(output ?? null)
+  const text = typeof output === 'string' ? output : JSON.stringify(output ?? null)
+  // What JSON.stringify answers for a function or a symbol.
+  if (text === undefined) throw new TypeError(`A tool cannot return a ${typeof output}`)
+  return text
+}
+
+/** The tool with its output as text, so that an output that cannot be written fails as the tool itself. */
+function asText(definition: ToolDefinition): ToolDefinition<string, unknown, string> {
+  return { ...definition, execute: async (input, context) => toText(await definition.execute(input, context)) }
 }
 
 // Compared as the exact string a browser sends, so an entry must already be one: '*', a path or a
@@ -80,13 +93,13 @@ export async function createMcpHandler(config: McpHandlerConfig): Promise<McpHan
       server.registerTool(
         definition.name,
         { description: definition.description, inputSchema: definition.input },
-        async (input: unknown): Promise<CallToolResult> => {
+        async (input: unknown, { mcpReq }: ServerContext): Promise<CallToolResult> => {
           const caller = callers.getStore()
           // Unreachable through `fetch`, which always runs the SDK inside `callers.run`.
           if (!caller) throw new Error(`Tool '${definition.name}' ran outside a request`)
           try {
-            const output = await runTool(definition, input, bindCaller(caller))
-            return { content: [{ type: 'text', text: toText(output) }] }
+            const text = await runTool(asText(definition), input, bindCaller(caller, mcpReq.signal))
+            return { content: [{ type: 'text', text }] }
           } catch (error) {
             // runTool lets only a ToolError out; its cause is what the tool really threw.
             const failure = error as Error
@@ -104,6 +117,8 @@ export async function createMcpHandler(config: McpHandlerConfig): Promise<McpHan
       // The SDK entry validates no Origin by design: the server that mounts it has to.
       const origin = request.headers.get('origin')
       if (origin !== null && !origins.has(origin)) return forbiddenOrigin()
+      // The SDK hears an abort only from the moment it starts to serve. 499 is its own answer to nobody.
+      if (request.signal.aborted) return new Response(null, { status: 499 })
       return callers.run(caller, () => handler.fetch(request, { parsedBody }))
     },
     close: () => handler.close()

@@ -78,6 +78,17 @@ async function mcpClient(handler: McpHandler, caller: ApiCaller, origin?: string
 
 const text = (result: any) => result.content[0].text as string
 
+/** One `whoami` call as a bare request, for a test that holds its signal. */
+function callWhoami(handler: McpHandler, caller: ApiCaller, signal: AbortSignal) {
+  const request = new Request('http://app.test/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'whoami', arguments: { tag: 'x' } } }),
+    signal
+  })
+  return handler.fetch(request, { caller })
+}
+
 describe('AI defineTool', () => {
   it('rejects a name a provider or MCP would refuse, and a missing description', () => {
     const base = { description: 'x', input: z.object({}), execute: async () => null }
@@ -218,6 +229,63 @@ describe('AI toAiTools and createMcpHandler serve the same tool', () => {
     expect(ai.error.cause.message).toBe('connection to 10.0.0.7 refused')
     expect(text(mcp)).toBe("Tool 'broken' failed")
     expect(failures.map(([e, tool]) => [(e as Error).message, tool])).toEqual([['connection to 10.0.0.7 refused', 'broken']])
+  })
+
+  it('treats an output that cannot be written as text as a failure of the tool', async () => {
+    const loop: Record<string, unknown> = {}
+    loop.self = loop
+    const outputs: Record<string, unknown> = { circular: loop, bigint: { id: 1n }, callable: () => 1 }
+    const failed: Array<[unknown, string]> = []
+    const strange = await createMcpHandler({
+      name: 'test',
+      version: '0.0.0',
+      tools: Object.entries(outputs).map(([name, output]) =>
+        defineTool({ name, description: name, input: z.object({}), execute: async () => output })
+      ),
+      allowedOrigins: [],
+      onError: (e, tool) => void failed.push([e, tool])
+    })
+    const client = await mcpClient(strange, apiAs('alice'))
+    for (const name of Object.keys(outputs)) {
+      const mcp = await client.callTool({ name, arguments: {} })
+      expect(mcp.isError).toBe(true)
+      expect(text(mcp)).toBe(`Tool '${name}' failed`)
+    }
+    await client.close()
+    await strange.close()
+    expect(failed.map(([error, tool]) => [error instanceof TypeError, tool])).toEqual([
+      [true, 'circular'],
+      [true, 'bigint'],
+      [true, 'callable']
+    ])
+  })
+
+  it('writes an output of nothing as null', async () => {
+    const silent = defineTool({ name: 'silent', description: 'x', input: z.object({}), execute: async () => undefined })
+    const mute = await createMcpHandler({ name: 'test', version: '0.0.0', tools: [silent], allowedOrigins: [] })
+    const client = await mcpClient(mute, apiAs('alice'))
+    expect(text(await client.callTool({ name: 'silent', arguments: {} }))).toBe('null')
+    await client.close()
+    await mute.close()
+  })
+
+  it('passes the abort of the MCP request to the API call a tool makes', async () => {
+    const controller = new AbortController()
+    let seen: AbortSignal | undefined
+    const caller: ApiCaller = async (_request, options) => {
+      seen = options?.signal
+      controller.abort()
+      return { status: 200, body: null }
+    }
+    await callWhoami(handler, caller, controller.signal)
+    expect(seen?.aborted).toBe(true)
+  })
+
+  it('runs no tool for a request that has already aborted', async () => {
+    const requests: ApiRequest[] = []
+    const response = await callWhoami(handler, apiAs('alice', requests), AbortSignal.abort())
+    expect(response.status).toBe(499)
+    expect(requests).toEqual([])
   })
 
   it('acts as the caller of each request, also when two run at once', async () => {

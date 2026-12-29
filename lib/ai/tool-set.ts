@@ -45,7 +45,7 @@ export function toAiTools<const DEFS extends readonly ToolDefinition[]>(definiti
       description: definition.description,
       inputSchema: definition.input,
       contextSchema: callerContextSchema,
-      execute: (input, { context }) => runTool(definition, input, bindCaller(context.caller))
+      execute: (input, { context, abortSignal }) => runTool(definition, input, bindCaller(context.caller, abortSignal))
     }
   }
   return tools as AiTools<DEFS>
