@@ -1,6 +1,6 @@
 # volcanic-tools, operational plan
 
-Last updated: 29 December 2026, 2.1, 2.2 and 2.3 closed; 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
+Last updated: 29 December 2026, 2.1, 2.2 and 2.3 closed, 2.4 started; 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
 
 ## Context
 
@@ -75,7 +75,7 @@ and the documentation states the rule. Each step names the defect it removes.
     vector store runs on PGlite with pgvector 0.8.1 in the suite, not on a PostgreSQL server; the
     mailer on a fake transport, not on a relay with STARTTLS. The samples take the MCP helpers in
     their own plans.
-- [ ] **2.4 Package.** A consumer installs what it uses. Verification: `npm run check-all`, `npx
+- [~] **2.4 Package.** A consumer installs what it uses. Verification: `npm run check-all`, `npx
   publint`, install size of a consumer that imports one module.
   - [ ] TOOLS-19: Every consumer installs 28 MB of adapters it may never import.
   - [ ] PKG-9: Compiler checks that are off and cost nothing (`noImplicitReturns`, `noUnusedLocals`,
@@ -84,3 +84,6 @@ and the documentation states the rule. Each step names the defect it removes.
   - [ ] PKG-12: Workflows: `permissions: contents: read`, actions pinned by hash, exact tool
     versions.
   - [ ] PKG-13: `@types/node` at the major of the required engine.
+  - 29 December 2026: work suspended soon after its start. Mailer, MFA and storage load their packages
+    as optional peers in a working copy, with no check run; uploads, compiler options, `SECURITY.md`
+    and workflows are to do.
