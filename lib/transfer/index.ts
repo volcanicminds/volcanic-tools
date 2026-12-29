@@ -362,6 +362,15 @@ export interface TransferConfig {
    * at most hourly.
    */
   expireFinishedAfterMs?: number
+  /**
+   * The origins whose pages may upload, where nothing in front of `handle` answers CORS: a list, or
+   * a function asked for each origin. Default any. `@tus/server` answers an origin missing from a
+   * list with the first of the list, which a browser refuses as well. A request served with
+   * `cors: 'host'` does not read it.
+   */
+  allowedOrigins?: string[] | ((origin: string) => boolean)
+  /** Whether those pages may send credentials, a cookie for one. Default `false`; it needs `allowedOrigins`. */
+  allowedCredentials?: boolean
 
   // Local Config
   local?: {
@@ -387,6 +396,18 @@ export type TransferEventCallback<T extends Upload | string = Upload> = (
   req: Request,
   res?: Response
 ) => void | Promise<void>
+/**
+ * Drops the CORS headers from what tus writes on `res`, which it does in one call: `writeHead` with
+ * names and values in a flat list. The ones already set on `res` stay: Node writes both together.
+ */
+function withoutCors(res: ServerResponse): void {
+  const writeHead = res.writeHead.bind(res) as (status: number, reason?: string, headers?: string[]) => ServerResponse
+  res.writeHead = ((status: number, reason?: string, headers: string[] = []) => {
+    const kept = headers.filter((_, i) => !/^access-control-/i.test(headers[i - (i % 2)]))
+    return writeHead(status, reason, kept)
+  }) as typeof res.writeHead
+}
+
 /**
  * A gate tus runs on every request it handles: the web `Request` `@tus/server` builds from the Node
  * one, and the upload's id (a fresh one on a creation). Throwing refuses the request: with an
@@ -424,6 +445,8 @@ export class TransferManager {
       maxSize,
       locker: config.locker,
       respectForwardedHeaders: true,
+      allowedOrigins: config.allowedOrigins,
+      allowedCredentials: config.allowedCredentials,
       // The owner is the request's, never the client's: one it sent under the key is dropped.
       onUploadCreate: async (_req, upload) => {
         const metadata = { ...upload.metadata }
@@ -595,8 +618,14 @@ export class TransferManager {
    * Serves a tus request as `owner`: an upload it creates is bound to the owner, and an upload
    * bound to another answers 404. Without an owner the request creates unbound uploads, which the
    * id alone opens, and reaches no bound one.
+   *
+   * With `cors: 'host'` the CORS policy is the caller's: the headers it set on `res` are the answer's,
+   * and no `Access-Control-*` of tus is added. A caller that allows an origin has written it there;
+   * for one it refuses it has written nothing, and the answer carries nothing. Without it,
+   * `allowedOrigins` and `allowedCredentials` decide.
    */
-  public handle(req: IncomingMessage, res: ServerResponse, owner?: string): Promise<void> {
+  public handle(req: IncomingMessage, res: ServerResponse, owner?: string, options: { cors?: 'host' } = {}): Promise<void> {
+    if (options.cors === 'host') withoutCors(res)
     return this.owners.run(owner, () => this.server.handle(req, res))
   }
 }

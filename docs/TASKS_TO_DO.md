@@ -43,6 +43,9 @@ and the documentation states the rule. Each step names the defect it removes.
     HTTP on the local store, another subject's `DELETE` on an upload, on its `.json` and on a file of
     the application answers 404 and the directory is unchanged. S3 is covered by the fake bucket of
     the suite; the three pending cases run against a real one with `TRANSFER_S3_URL`.
+  - 29 December 2026, TOOLS-12 with item 4.4 of volcanic-backend: an upload answers the origins of the
+    server that hosts it, or `allowedOrigins` where the manager stands alone. One planted defect
+    caught. No real browser: requests with an `Origin` header, on the backend started for the test.
 - [x] **2.2 Object storage on one S3 client.** The storage module runs on the AWS SDK that the
   package already carries. Verification: `npm test` green with the new cases, `npm audit --omit=dev`
   clean.

@@ -175,13 +175,13 @@ A facade over a Pino-like logger the host process puts on the globals. Each func
 
 - It writes only when `globalThis.isLoggingEnabled` is truthy and `globalThis.log` has the method;
   otherwise it does nothing and never throws.
-- `@volcanicminds/backend` 5 sets `global.log` but never sets `global.isLoggingEnabled`: inside a backend
-  application these calls are silent until the application sets `global.isLoggingEnabled = true`.
+- `@volcanicminds/backend` 5 sets both, and the flag is false only with `LOG_LEVEL=silent`: inside a backend
+  application these calls write with nothing else to do. Any other host sets the two globals itself.
 
 ```typescript
 import * as log from '@volcanicminds/tools/logger'
 
-// once, if the host does not set it; the package ships no global type for this flag
+// outside the backend, once; the package ships no global type for this flag
 ;(globalThis as { isLoggingEnabled?: boolean }).isLoggingEnabled = true
 log.info('Application started')
 log.error({ err: new Error('Oops') }, 'Something went wrong')
@@ -298,6 +298,8 @@ interface TransferConfig {
   locker?: Locker                      // from @tus/server; default a lock in this process's memory
   expireAfterMs?: number               // unfinished uploads older than this are deleted; default 24 h, 0 never
   expireFinishedAfterMs?: number       // finished uploads idle this long are deleted; default 0, never
+  allowedOrigins?: string[] | ((origin: string) => boolean)  // without a host that answers CORS: default any
+  allowedCredentials?: boolean         // default false; needs allowedOrigins
   local?: { directory: string }        // required with driver 'local'
   s3?: {                               // required with driver 's3'
     bucket: string
@@ -391,6 +393,10 @@ class TransferManager {
   the bare id.
 - The tus server is created with `respectForwardedHeaders: true`: upload URLs are built from
   `X-Forwarded-Host` and `X-Forwarded-Proto`, so put it behind a proxy that sets or strips them.
+- CORS: `handle(req, res, owner, { cors: 'host' })` leaves the policy to the caller. The headers it set on `res`
+  go out as they are, and no `Access-Control-*` of tus is added, not even for an origin the caller refuses. The
+  backend calls it so, and its own `cors` settings decide. Without the option, tus answers: any origin, or
+  `allowedOrigins` and `allowedCredentials`.
 - `setValidator` runs on every request that creates an upload or reaches one (`onIncomingRequest`). A
   validator that throws refuses the request: tus answers with the error's `status_code` and `body` when it
   has both.
@@ -913,7 +919,9 @@ await startServer({ ...layer, mfaManager, challengeDeliveryManager, transferMana
   `reply.hijack()`. Requests with a valid credential are served; a request with no or an invalid credential
   gets 401 `UNAUTHORIZED` unless `transferManager.isValid(req)` (your `setAnonymousAccess` check, which
   receives the Fastify request) answers `true`, the way to accept signed upload links. Which authenticated
-  subject may upload what is the application's decision. The tus validator and hooks receive the web
+  subject may upload what is the application's decision. Uploads from a page on another origin follow the
+  backend's CORS policy (`CORS_ORIGINS`), which gains the headers of the protocol by itself: `allowedOrigins`
+  here is not read. The tus validator and hooks receive the web
   `Request` that `@tus/server` builds from the raw Node request, not the Fastify request, so `req.user` is
   not on it.
 - Challenge delivery: for login codes (`purpose` `identify` or `verify`) the backend calls `deliver` after
@@ -921,8 +929,8 @@ await startServer({ ...layer, mfaManager, challengeDeliveryManager, transferMana
   becomes a log line. For a tenant destruction code (`purpose: 'destruction'`) it awaits `deliver`, and a
   failure answers 503 `DESTRUCTION_FACTOR_NOT_AVAILABLE`. The full message type is
   `ChallengeDelivery` (`channel`, `to`, `code`, `purpose`, `expiresAt`, `plane`, `tenantId`, `subjectId`, `locale`).
-- Logger: the backend sets `global.log` but not `global.isLoggingEnabled`; set it to `true` if you want
-  `@volcanicminds/tools/logger` to write.
+- Logger: the backend sets `global.log` and `global.isLoggingEnabled`, so `@volcanicminds/tools/logger` writes
+  to the backend's logger, at the level of `LOG_LEVEL`.
 - Vector store on the backend's data layer: use the handle's raw SQL, which runs inside the tenant's
   container (`access` from `@volcanicminds/backend/db`, `dataContext` from `@volcanicminds/backend`):
   `new PgVectorStore({ query: (sql, params) => access(dataContext(req)).raw.query(sql, params), dimensions: 1536 })`.

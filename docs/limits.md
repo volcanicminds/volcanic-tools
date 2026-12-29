@@ -48,6 +48,8 @@
 | `partSize` (S3) | 8 MB (`8 * 1024 * 1024`) | 5 MB |
 | `maxSize`  | None: required, in bytes; `0` is no limit | 0 |
 
+- Without `allowedOrigins` a page of any origin may upload where nothing in front answers CORS. Mounted by
+  `@volcanicminds/backend`, the backend's policy decides and the option is not read.
 - `maxSize` bounds one upload. What one owner may store in all is `canCreate`, asked before each creation: anything
   but `true` answers 413.
 - Two requests are kept off the same upload by a lock in the memory of the process. Several instances on one store

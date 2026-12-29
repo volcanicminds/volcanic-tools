@@ -272,6 +272,9 @@ check given to `setAnonymousAccess` answers `true` for it, a signed upload link 
 transfer.setAnonymousAccess((req) => verifyUploadSignature(req.headers['x-upload-signature']))
 ```
 
+A page on another origin uploads when the backend's CORS policy (`CORS_ORIGINS`) lets it, as on every other
+route: there is nothing to configure here.
+
 `setValidator` is a different gate: it runs inside tus on every request that creates an upload or reaches one,
 with the web `Request` tus builds and the upload's id, and a validator that throws refuses the request. Throw an
 object with a `status_code` and a `body` to choose the answer: any other error answers a fixed text and, with no
@@ -308,6 +311,11 @@ await fastify.register(async (uploads) => {
 
 Call `reply.hijack()` after `handle`, not before: on a hijacked reply Fastify answers for no error, and a `handle`
 that rejects would leave the client waiting. `@volcanicminds/backend` mounts the endpoint by itself.
+
+On its own the endpoint answers CORS itself, to any origin: `allowedOrigins` (a list, or a function) limits it,
+and `allowedCredentials: true` lets those pages send cookies. A server with a CORS policy of its own sets its
+headers on the raw response and calls `transfer.handle(req.raw, reply.raw, owner, { cors: 'host' })`: tus then
+adds none.
 
 #### Events
 

@@ -916,6 +916,56 @@ describe('TransferManager', () => {
       for (const name of CONTRACT) expect(typeof manager[name]).toBe('function')
     })
 
+    it('adds no CORS header of its own where the host answers for the policy, and keeps the host ones', async () => {
+      const PAGE = 'https://app.example'
+      const manager = local({ allowedOrigins: ['https://another.example'] })
+      const http = createServer((req, res) => {
+        // What the host allows; an origin it refuses gets nothing.
+        if (req.headers.origin === PAGE) res.setHeader('Access-Control-Allow-Origin', PAGE)
+        res.setHeader('X-Request-Id', 'r-1')
+        void manager.handle(req, res, undefined, { cors: 'host' })
+      })
+      await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve))
+      const url = `http://127.0.0.1:${(http.address() as AddressInfo).port}/files`
+      try {
+        const create = (origin: string) =>
+          fetch(url, { method: 'POST', headers: { ...TUS, 'Upload-Length': '5', origin } })
+        const names = (res: Response) => [...res.headers.keys()].filter((name) => name.startsWith('access-control-'))
+
+        const allowed = await create(PAGE)
+        expect(allowed.status).toBe(201)
+        expect(names(allowed)).toEqual(['access-control-allow-origin'])
+        expect(allowed.headers.get('access-control-allow-origin')).toBe(PAGE)
+        expect(allowed.headers.get('x-request-id')).toBe('r-1')
+        expect(allowed.headers.get('location')).toMatch(/\/files\/[0-9a-f]{32}$/)
+        expect(allowed.headers.get('tus-resumable')).toBe('1.0.0')
+
+        const refused = await create('https://elsewhere.example')
+        expect(refused.status).toBe(201)
+        expect(names(refused)).toEqual([])
+      } finally {
+        manager.close()
+        await new Promise((resolve) => http.close(resolve))
+      }
+    })
+
+    it('answers CORS itself without a host, to any origin or to the configured ones', async () => {
+      const PAGE = 'https://app.example'
+      const answer = async (over: object, origin: string) => {
+        const { base, stop } = await serve(local(over))
+        try {
+          const { headers } = await fetch(`${base}/files`, { method: 'OPTIONS', headers: { ...TUS, origin } })
+          return [headers.get('access-control-allow-origin'), headers.get('access-control-allow-credentials')]
+        } finally {
+          await stop()
+        }
+      }
+      expect((await answer({}, PAGE))[0]).toMatch(/^(\*|https:\/\/app\.example)$/)
+      const listed = { allowedOrigins: [PAGE], allowedCredentials: true }
+      expect(await answer(listed, PAGE)).toEqual([PAGE, 'true'])
+      expect((await answer(listed, 'https://elsewhere.example'))[0]).not.toBe('https://elsewhere.example')
+    })
+
     it('answers getPath with the configured path', () => {
       expect(local({ path: '/uploads' }).getPath()).toBe('/uploads')
     })
