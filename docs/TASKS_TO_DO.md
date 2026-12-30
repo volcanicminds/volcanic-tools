@@ -1,6 +1,6 @@
 # volcanic-tools, operational plan
 
-Last updated: 29 December 2026, 2.1, 2.2 and 2.3 closed, 2.4 started; 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
+Last updated: 30 December 2026, 2.4 closed; 29 December 2026, 2.1, 2.2 and 2.3 closed; 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
 
 ## Context
 
@@ -75,15 +75,24 @@ and the documentation states the rule. Each step names the defect it removes.
     vector store runs on PGlite with pgvector 0.8.1 in the suite, not on a PostgreSQL server; the
     mailer on a fake transport, not on a relay with STARTTLS. The samples take the MCP helpers in
     their own plans.
-- [~] **2.4 Package.** A consumer installs what it uses. Verification: `npm run check-all`, `npx
+- [x] **2.4 Package.** A consumer installs what it uses. Verification: `npm run check-all`, `npx
   publint`, install size of a consumer that imports one module.
-  - [ ] TOOLS-19: Every consumer installs 28 MB of adapters it may never import.
-  - [ ] PKG-9: Compiler checks that are off and cost nothing (`noImplicitReturns`, `noUnusedLocals`,
+  - [x] TOOLS-19: Every consumer installs 28 MB of adapters it may never import.
+  - [x] PKG-9: Compiler checks that are off and cost nothing (`noImplicitReturns`, `noUnusedLocals`,
     `noImplicitAny`).
-  - [ ] PKG-11: `SECURITY.md` and, where missing, `LICENSE`.
-  - [ ] PKG-12: Workflows: `permissions: contents: read`, actions pinned by hash, exact tool
-    versions.
-  - [ ] PKG-13: `@types/node` at the major of the required engine.
-  - 29 December 2026: work suspended soon after its start. Mailer, MFA and storage load their packages
-    as optional peers in a working copy, with no check run; uploads, compiler options, `SECURITY.md`
-    and workflows are to do.
+  - [x] PKG-11: `SECURITY.md` and, where missing, `LICENSE`.
+  - [x] PKG-12: Workflows: `permissions: contents: read`, exact tool versions, an audit that covers
+    the optional peers.
+  - [!] PKG-12: Actions pinned by hash. Blocked by: the hash of each action, to be read from GitHub.
+    They stay at their major version.
+  - [x] PKG-13: `@types/node` at the major of the required engine.
+  - 30 December 2026: the packages of mailer, MFA, storage and uploads are optional peers. An
+    application that installs the packed library alone takes 660 KB (28.4 MB with every adapter as a
+    dependency) and loads the root, `/logger`, `/ai` and `/mcp`; the other modules stop with the
+    package they miss and the command that installs it. With the packages those commands name, a
+    second round creates the mailer, verifies an MFA code and completes an upload over HTTP. The root
+    exports `log`, `ai` and `mcp` alone.
+  - 30 December 2026: `check-all` 0 errors, 252 tests passing and 3 pending, publint clean, seven
+    planted defects each caught by a test. `npm audit`: nothing in what an application installs, 3
+    moderate in the development tools (`minimatch` under `glob` and `mocha`). Not run: the S3 store
+    on a real bucket.

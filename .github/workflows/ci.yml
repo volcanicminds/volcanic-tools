@@ -4,6 +4,9 @@ on:
     branches: [main, develop, v5]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -14,9 +17,9 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run type-check
-      # The dependencies a consumer installs. Dev-only advisories never reach a deployment;
-      # a high one in production dependencies stops the build.
-      - run: npm audit --omit=dev --audit-level=high
+      # The whole tree: what a consumer installs are optional peers, which here are development
+      # dependencies, and `--omit=dev` would leave them all out.
+      - run: npm audit --audit-level=high
       - run: npm test
       - run: npm run build
-      - run: npx publint
+      - run: npx --yes publint@0.3.25

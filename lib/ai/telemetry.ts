@@ -1,6 +1,5 @@
 import type { Telemetry } from 'ai'
-
-const OTEL_PEER = '@ai-sdk/otel'
+import { isMissingPeer } from '../util/peer.js'
 
 declare global {
   // The AI SDK's process-wide integration registry: `registerTelemetry` appends to it, with no
@@ -36,8 +35,7 @@ async function register(): Promise<void> {
   try {
     ;({ OpenTelemetry } = await import('@ai-sdk/otel'))
   } catch (error) {
-    const { code, message } = error as { code?: unknown; message?: unknown }
-    if (code === 'ERR_MODULE_NOT_FOUND' && typeof message === 'string' && message.includes(OTEL_PEER)) return
+    if (isMissingPeer(error, '@ai-sdk/otel')) return
     throw error
   }
 

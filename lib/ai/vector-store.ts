@@ -127,7 +127,7 @@ export class PgVectorStore {
           'cannot use. Move it where every role can: ALTER EXTENSION vector SET SCHEMA public'
       )
     }
-    const [major, minor] = String(found.version).split('.').map(Number)
+    const [major = 0, minor = 0] = String(found.version).split('.').map(Number)
     return { schema: `"${found.schema.replaceAll('"', '""')}"`, iterativeScan: major > 0 || minor >= 8 }
   }
 

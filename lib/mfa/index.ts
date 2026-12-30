@@ -1,5 +1,8 @@
-import * as OTPAuth from 'otpauth'
-import QRCode from 'qrcode'
+import { requirePeer } from '../util/peer.js'
+
+const PEERS = 'otpauth@9 qrcode@1'
+const OTPAuth = requirePeer<typeof import('otpauth')>('otpauth', '@volcanicminds/tools/mfa', PEERS)
+const QRCode = requirePeer<typeof import('qrcode')>('qrcode', '@volcanicminds/tools/mfa', PEERS)
 
 export interface MfaSetupDetails {
   secret: string

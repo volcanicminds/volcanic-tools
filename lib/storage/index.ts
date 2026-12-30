@@ -1,12 +1,16 @@
 import { addAbortSignal, Readable } from 'stream'
-import { GetObjectCommand, PutObjectCommand, S3 } from '@aws-sdk/client-s3'
-import type { PutObjectCommandInput } from '@aws-sdk/client-s3'
-import { Upload } from '@aws-sdk/lib-storage'
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { wholeNumber } from '../util/number.js'
+import { requirePeer } from '../util/peer.js'
 import { report } from '../util/report.js'
 import { deleteObjects, missingOnS3, s3ClientConfig } from '../util/s3.js'
+import type { PutObjectCommandInput, S3 } from '@aws-sdk/client-s3'
 import type { S3Connection } from '../util/s3.js'
+
+const PEERS = '@aws-sdk/client-s3@3 @aws-sdk/lib-storage@3 @aws-sdk/s3-request-presigner@3'
+const peer = <T>(name: string) => requirePeer<T>(name, '@volcanicminds/tools/storage', PEERS)
+const aws = peer<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3')
+const { Upload } = peer<typeof import('@aws-sdk/lib-storage')>('@aws-sdk/lib-storage')
+const { getSignedUrl } = peer<typeof import('@aws-sdk/s3-request-presigner')>('@aws-sdk/s3-request-presigner')
 
 const MIB = 1024 * 1024
 /** The smallest part S3 takes, the last one apart. */
@@ -78,7 +82,7 @@ export class StorageManager {
     const { bucket, partSize = 16 * MIB, ...connection } = config
     this.bucket = bucket
     this.partSize = wholeNumber('StorageManager: partSize', partSize, 'bytes', MIN_PART_SIZE)
-    this.client = new S3({
+    this.client = new aws.S3({
       ...s3ClientConfig(connection),
       // By default the client signs into the URL of an upload the checksum of the empty body it has at
       // that moment, and S3 then refuses the file.
@@ -223,7 +227,7 @@ export class StorageManager {
   /** A URL that downloads the file with no other credential. */
   public async getFileUrl(objectName: string, options: FileUrlOptions = {}): Promise<string> {
     this.validatePath(objectName)
-    const command = new GetObjectCommand({ Bucket: this.bucket, Key: objectName })
+    const command = new aws.GetObjectCommand({ Bucket: this.bucket, Key: objectName })
     return getSignedUrl(this.client, command, { expiresIn: this.expiresIn(options) })
   }
 
@@ -231,7 +235,7 @@ export class StorageManager {
   public async getUploadUrl(objectName: string, options: UploadUrlOptions = {}): Promise<string> {
     this.validatePath(objectName)
     const { contentType, size } = options
-    const command = new PutObjectCommand({
+    const command = new aws.PutObjectCommand({
       Bucket: this.bucket,
       Key: objectName,
       ContentType: contentType,

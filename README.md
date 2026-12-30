@@ -13,6 +13,20 @@ Tools for the volcanic (minds) backend. This library provides a collection of mo
 npm install @volcanicminds/tools
 ```
 
+The packages a module works with are optional peers: install those of the modules you import, and no
+other. A module whose package is missing stops with an error that says what to install.
+
+| Module | Packages |
+| --- | --- |
+| `/mailer` | `nodemailer@10` |
+| `/mfa` | `otpauth@9 qrcode@1` |
+| `/storage` | `@aws-sdk/client-s3@3 @aws-sdk/lib-storage@3 @aws-sdk/s3-request-presigner@3` |
+| `/transfer`, files on disk | `@tus/server@2 @tus/file-store@2` |
+| `/transfer`, files on S3 | `@tus/server@2 @tus/s3-store@2` |
+| `/ai` | `ai@7 zod@4` and the package of the provider, see [AI module](#ai-module) |
+| `/mcp` | `@modelcontextprotocol/server@2 zod@4` |
+| `/logger` | none |
+
 ## Requirements
 
 - Node.js >= 26.x
@@ -31,9 +45,8 @@ For detailed information about hardcoded limits, default configuration values (e
 
 ## Usage
 
-This package supports both root imports and sub-path imports to optimize bundle size and tree-shaking.
-
-### Import specific features (Recommended)
+Each module has its own subpath. The root exports only the ones that load with no optional peer installed, as
+the namespaces `log`, `ai` and `mcp`.
 
 ```typescript
 import * as mfa from '@volcanicminds/tools/mfa'

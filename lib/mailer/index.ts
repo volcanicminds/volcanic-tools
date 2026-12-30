@@ -1,6 +1,9 @@
-import nodemailer, { Transporter, SendMailOptions } from 'nodemailer'
+import type { Transporter, SendMailOptions } from 'nodemailer'
 import { wholeNumber } from '../util/number.js'
+import { requirePeer } from '../util/peer.js'
 import { report } from '../util/report.js'
+
+const nodemailer = requirePeer<typeof import('nodemailer')>('nodemailer', '@volcanicminds/tools/mailer', 'nodemailer@10')
 
 export interface MailerConfig {
   host: string
@@ -69,7 +72,7 @@ const ENTITIES: Record<string, string> = {
 
 // One pass: '&amp;lt;' is the text '&lt;', not '<'.
 function decodeEntities(text: string): string {
-  return text.replace(ENTITY_REGEX, (entity) => ENTITIES[entity])
+  return text.replace(ENTITY_REGEX, (entity) => ENTITIES[entity] ?? entity)
 }
 
 /** A link as `text (url)`, still encoded; only the url when the text says nothing else. */
@@ -98,7 +101,7 @@ function toPlainText(html: string): string {
   for (let tag = tags.exec(html); tag; tag = tags.exec(html)) {
     parts.push(html.slice(from, tag.index))
     from = tags.lastIndex
-    const name = NAME_REGEX.exec(tag[0])?.[1].toLowerCase()
+    const name = NAME_REGEX.exec(tag[0])?.[1]?.toLowerCase()
     if (name === 'title' || name === 'style' || name === 'script') {
       // What a reader never sees. Its end is looked for by name, as the content may hold a '<' of its own;
       // without one it hides the rest, as in a browser.
@@ -108,7 +111,7 @@ function toPlainText(html: string): string {
     } else if (name === 'a') {
       endLink()
       const href = HREF_REGEX.exec(tag[0])
-      if (href) link = { href: href[1] ?? href[2] ?? href[3], at: parts.length }
+      if (href) link = { href: href[1] ?? href[2] ?? href[3] ?? '', at: parts.length }
     } else if (name === '/a') {
       endLink()
     } else if (name === 'br') {
