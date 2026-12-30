@@ -1,8 +1,8 @@
 # CLAUDE.md — @volcanicminds/tools
 
 > Pacchetto npm `@volcanicminds/tools` (v5.0.0, branch `v5`). Libreria di utility **tree-shakeable**
-> per l'ecosistema Volcanic Minds (vedi mappa nel CLAUDE.md di `volcanic-backend`). Rete di prove:
-> 13 spec, nessuna copertura misurata.
+> per l'ecosistema Volcanic Minds (vedi mappa nel CLAUDE.md di `volcanic-backend`). Prove con
+> `npm test` (mocha, `test/**/*.spec.ts`); nessuna copertura misurata.
 
 ## Convenzioni
 
@@ -22,7 +22,7 @@ Cablaggio dell'**AI SDK 7**.
 - La registrazione è per processo e non si azzera: i suoi test lanciano ogni scenario in un processo nuovo (`test/fixtures/ai-telemetry.ts`), con le span raccolte in memoria.
 - Sotto mocha gli spec si caricano con `require()`: con tsx gli import statici di `ai` nello spec sono una copia CommonJS, diversa dall'`import()` dinamico della lib. Per confronti di identità (`instanceof`) nei test, prendere la classe con `await import('ai')`.
 
-> Nota AI: quando si lavora su questo modulo, i modelli Claude più recenti, al 19 ottobre 2026, sono la famiglia 5 (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-1`); non hardcodare come default i vecchi id degli esempi del README (es. `claude-3-5-sonnet-20240620`).
+> Nota AI: la libreria non ha id di modello predefiniti, arrivano dalla configurazione o da `*_MODEL`; non aggiungerne. Per esempi e prove, i modelli Claude più recenti al 30 dicembre 2026 sono `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5` e `claude-fable-5-2`.
 
 ## Documentazione
 
