@@ -1,6 +1,6 @@
 # volcanic-tools, operational plan
 
-Last updated: 30 December 2026, 2.4 closed, the vector store of 2.3 on a PostgreSQL server; 29 December 2026, 2.1, 2.2 and 2.3 closed; 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
+Last updated: 30 December 2026, 1.1 done but for TypeScript 7, 2.4 closed, the vector store of 2.3 on a PostgreSQL server; 29 December 2026, 2.1, 2.2 and 2.3 closed; 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
 
 ## Context
 
@@ -14,9 +14,12 @@ shared by the four packages (publication on npm, the fate of `main`) live in vol
 
 ## Phase 1, maintenance
 
-- [ ] **1.1 Development majors.** TypeScript 7 (here `^5.9.3`, on npm 7.0.2), ESLint 10
-  (`^9.39.2`, 10.16.0), `globals` 17 (`^16.5.0`, 17.15.0); versions read on npm on 2 December
-  2026. Verification: lint, type-check, tests, build and publint green.
+- [!] **1.1 Development majors.** TypeScript 7, ESLint 10, `globals` 17. Blocked by: a
+  `typescript-eslint` that accepts TypeScript 7. Verification: lint, type-check, tests, build and
+  publint green.
+  - [x] TypeScript 6.0, ESLint 10.17, `globals` 17.15. 30 December 2026: lint and type-check clean, 253
+    tests passing (3 pending), build and publint green.
+  - [!] TypeScript 7: `typescript-eslint` 8.79.0 accepts `<6.1.0` (npm, 30 December 2026).
 
 ## Phase 2, code review
 
