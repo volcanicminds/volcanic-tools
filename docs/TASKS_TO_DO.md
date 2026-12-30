@@ -1,6 +1,6 @@
 # volcanic-tools, operational plan
 
-Last updated: 30 December 2026, 2.4 closed; 29 December 2026, 2.1, 2.2 and 2.3 closed; 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
+Last updated: 30 December 2026, 2.4 closed, the vector store of 2.3 on a PostgreSQL server; 29 December 2026, 2.1, 2.2 and 2.3 closed; 28 December 2026, phase 2 from the code review; 2 December 2026, plan created.
 
 ## Context
 
@@ -72,9 +72,12 @@ and the documentation states the rule. Each step names the defect it removes.
     model ids.
   - 29 December 2026: `npm test` 241 passing, 3 pending, 0 failing; 31 planted defects caught, one of
     them after a stronger case. A megabyte of hostile HTML becomes text in under 0.1 seconds. The
-    vector store runs on PGlite with pgvector 0.8.1 in the suite, not on a PostgreSQL server; the
-    mailer on a fake transport, not on a relay with STARTTLS. The samples take the MCP helpers in
-    their own plans.
+    vector store runs on PGlite with pgvector 0.8.1 in the suite; the mailer on a fake transport, not
+    on a relay with STARTTLS. The samples take the MCP helpers in their own plans.
+  - 30 December 2026: the vector store's tests pass on PostgreSQL 18.6 with pgvector 0.8.7. Eight
+    stores that create one table together give no error. `upsertMany` writes its rows in id order: in
+    the caller's order, two calls on the same rows deadlocked (5 errors in 12 rounds of 8 stores; 0
+    in id order). The case is in `test/unit/vector-store.spec.ts` and catches the order taken out.
 - [x] **2.4 Package.** A consumer installs what it uses. Verification: `npm run check-all`, `npx
   publint`, install size of a consumer that imports one module.
   - [x] TOOLS-19: Every consumer installs 28 MB of adapters it may never import.

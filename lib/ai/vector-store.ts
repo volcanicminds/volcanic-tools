@@ -209,8 +209,9 @@ export class PgVectorStore {
    */
   async upsertMany(rows: VectorRow[]): Promise<void> {
     for (const { embedding } of rows) this.assertEmbedding(embedding)
-    // ON CONFLICT DO UPDATE refuses to touch a row twice in one statement.
-    const unique = [...new Map(rows.map((row) => [row.id, row])).values()]
+    // ON CONFLICT DO UPDATE refuses to touch a row twice in one statement. In id order: two calls that
+    // write the same rows wait for one another, and in different orders the server would end one of them.
+    const unique = [...new Map(rows.map((row) => [row.id, row])).values()].sort((a, b) => (a.id < b.id ? -1 : 1))
     if (!unique.length) return
     const { schema } = await this.extension()
     for (let start = 0; start < unique.length; start += INSERT_ROWS) {

@@ -704,8 +704,9 @@ class PgVectorStore {
   pgvector 0.8 or later, `hnsw.iterative_scan`, inside the statement: both last until the end of the transaction.
   Limits in `docs/limits.md`.
 - `upsert` is `INSERT ... ON CONFLICT (id) DO UPDATE`; `upsertMany` writes 500 rows a statement, checks every
-  embedding before the first one, keeps the last row of a repeated `id`, and sends nothing for an empty list. Each
-  statement is atomic, the whole call is not.
+  embedding before the first one, keeps the last row of a repeated `id`, and sends nothing for an empty list. The
+  rows go in `id` order, so two calls on the same rows wait for one another and never deadlock. Each statement is
+  atomic, the whole call is not.
 - Errors: the constructor throws without `query`, with a `table` or `schema` that does not match
   `/^[a-z_][a-z0-9_]{0,62}$/i`, and with `dimensions` out of range; `upsert` and `search` throw
   `PgVectorStore: embedding length <n> does not match configured dimensions <d>`, or name the index of a value that

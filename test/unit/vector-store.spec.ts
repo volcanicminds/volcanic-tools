@@ -131,6 +131,26 @@ describe('PgVectorStore configuration', () => {
   })
 })
 
+// Two calls that lock the same rows in different orders can wait for one another, and the server ends one.
+describe('PgVectorStore.upsertMany beside another call', () => {
+  it('writes the rows in id order, whatever the order they come in, and the last of two with one id', async () => {
+    const written: unknown[][] = []
+    const store = new PgVectorStore({
+      query: async (sql: string, params?: unknown[]) => {
+        if (/INSERT INTO/.test(sql)) written.push(params!)
+        return { rows: [{ schema: 'public', version: '0.8.1', usable: true }] }
+      },
+      dimensions: 2
+    })
+    const row = (id: string, content = id) => ({ id, content, embedding: [1, 0] })
+    await store.upsertMany([row('b', 'old'), row('c'), row('a'), row('b', 'new')])
+    await store.upsertMany([row('a'), row('b'), row('c')])
+    const each = (field: number) => written.map((params) => params.filter((_, i) => i % 4 === field))
+    expect(each(0)).toEqual([['a', 'b', 'c'], ['a', 'b', 'c']])
+    expect(each(1)[0]).toEqual(['a', 'new', 'c'])
+  })
+})
+
 describe('PgVectorStore checks its input before any statement', () => {
   const statements: Statement[] = []
   const store = new PgVectorStore({
